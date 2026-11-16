@@ -24,11 +24,13 @@
             <option value="JPY">JPY</option>
           </select>
         </label>
+        <button type="button" id="btn-refresh-prices" class="btn btn-secondary">Refresh prices</button>
         <button type="button" id="btn-export" class="btn btn-secondary">Export</button>
         <button type="button" id="btn-import" class="btn btn-secondary">Import</button>
         <input id="import-file" type="file" accept="application/json,.json" hidden />
       </div>
     </header>
+    <p id="price-status" class="muted price-status"></p>
 
     <main>
       <section id="view-overview">
@@ -36,6 +38,7 @@
           <div>
             <p class="muted">Net worth</p>
             <p id="grand-total" class="hero-number">$0.00</p>
+            <p id="pnl-summary" class="muted"></p>
           </div>
           <button type="button" id="btn-add-portfolio" class="btn btn-primary">New portfolio</button>
         </div>
@@ -57,7 +60,10 @@
             <p id="detail-meta" class="muted"></p>
           </div>
           <div class="detail-actions">
-            <p id="portfolio-total" class="hero-number">$0.00</p>
+            <div class="detail-totals">
+              <p id="portfolio-total" class="hero-number">$0.00</p>
+              <p id="detail-pnl" class="muted"></p>
+            </div>
             <button type="button" id="btn-delete-portfolio" class="btn btn-danger">Delete portfolio</button>
           </div>
         </div>
@@ -75,7 +81,9 @@
                   <th>Platform</th>
                   <th>Type</th>
                   <th>Risk</th>
+                  <th class="num">Price</th>
                   <th class="num">Value</th>
+                  <th class="num">P/L</th>
                   <th class="num">Share</th>
                   <th class="actions-col"><span class="sr-only">Actions</span></th>
                 </tr>
@@ -120,6 +128,33 @@
         <label>
           Risk
           <select id="asset-risk" name="risk" required></select>
+        </label>
+        <label class="check-row">
+          <input id="asset-custom" name="custom" type="checkbox" />
+          <span>Custom asset — not listed on CoinGecko or Finnhub</span>
+        </label>
+        <div id="price-api-fields">
+          <label>
+            Price source
+            <select id="asset-provider" name="provider">
+              <option value="coingecko">CoinGecko (crypto)</option>
+              <option value="finnhub">Finnhub (stocks)</option>
+            </select>
+          </label>
+          <label>
+            Ticker / coin id
+            <input id="asset-ticker" name="ticker" type="text" maxlength="80" autocomplete="off" placeholder="AAPL or bitcoin" />
+            <span id="ticker-hint" class="field-hint">CoinGecko uses ids like bitcoin. Finnhub uses symbols like AAPL.</span>
+            <span id="ticker-status" class="field-hint" role="status"></span>
+          </label>
+        </div>
+        <label>
+          Quantity
+          <input id="asset-quantity" name="quantity" type="number" min="0" step="any" />
+        </label>
+        <label>
+          Entry price
+          <input id="asset-entry-price" name="entryPrice" type="number" min="0" step="any" />
         </label>
         <label>
           Value

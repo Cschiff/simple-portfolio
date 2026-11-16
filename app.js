@@ -48,9 +48,25 @@
     assetRisk: document.getElementById("asset-risk"),
     assetValue: document.getElementById("asset-value"),
     assetPriceUrl: document.getElementById("asset-price-url"),
+    assetProvider: document.getElementById("asset-provider"),
+    assetTicker: document.getElementById("asset-ticker"),
+    assetCustom: document.getElementById("asset-custom"),
+    priceApiFields: document.getElementById("price-api-fields"),
+    tickerStatus: document.getElementById("ticker-status"),
+    assetSubmit: document.querySelector("#asset-form button[type='submit']"),
+    assetQuantity: document.getElementById("asset-quantity"),
+    assetEntryPrice: document.getElementById("asset-entry-price"),
+    pnlSummary: document.getElementById("pnl-summary"),
+    detailPnl: document.getElementById("detail-pnl"),
+    priceStatus: document.getElementById("price-status"),
     newPlatformRow: document.getElementById("new-platform-row"),
     newPlatformName: document.getElementById("new-platform-name")
   };
+
+  var API_BASE =
+    window.location.protocol === "http:" && window.location.port === "8000"
+      ? ""
+      : "http://127.0.0.1:8000";
 
   var state = loadState();
   var selectedPortfolioId = null;
@@ -120,7 +136,13 @@
             type: asset.type,
             risk: asset.risk,
             value: Number(asset.value),
-            priceUrl: typeof asset.priceUrl === "string" ? asset.priceUrl : ""
+            priceUrl: typeof asset.priceUrl === "string" ? asset.priceUrl : "",
+            custom: !!asset.custom,
+            provider: typeof asset.provider === "string" ? asset.provider : "",
+            ticker: typeof asset.ticker === "string" ? asset.ticker : "",
+            quantity: optionalNumber(asset.quantity),
+            entryPrice: optionalNumber(asset.entryPrice),
+            lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null
           };
         })
       };
@@ -144,6 +166,335 @@
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   }
 
+  function optionalNumber(value) {
+    if (value === "" || value == null) return null;
+    var number = Number(value);
+    return isFinite(number) ? number : null;
+  }
+
+  function marketValue(asset) {
+    if (asset.quantity && asset.lastQuote && typeof asset.lastQuote.price === "number") {
+      return asset.quantity * asset.lastQuote.price;
+    }
+    return Number(asset.value) || 0;
+  }
+
+  function costBasis(asset) {
+    if (asset.quantity && asset.entryPrice) {
+      return asset.quantity * asset.entryPrice;
+    }
+    return null;
+  }
+
+  function pnlClass(value) {
+    if (value == null || value === 0) return "";
+    return value > 0 ? "pnl-up" : "pnl-down";
+  }
+
+  function assetPnl(asset) {
+    var cost = costBasis(asset);
+    if (cost == null) return null;
+    return marketValue(asset) - cost;
+  }
+
+  function formatPnl(asset) {
+    var pnl = assetPnl(asset);
+    if (pnl == null) return "—";
+    var sign = pnl > 0 ? "+" : pnl < 0 ? "−" : "";
+    var cost = costBasis(asset);
+    var pct = cost
+      ? " (" + sign + Math.abs((pnl / cost) * 100).toFixed(1) + "%)"
+      : "";
+    return sign + money(Math.abs(pnl)) + pct;
+  }
+
+  function fillPnl(el, assets) {
+    if (!el) return;
+    var cost = 0;
+    var trackedMarket = 0;
+    var hasCost = false;
+    (assets || []).forEach(function (asset) {
+      var basis = costBasis(asset);
+      if (basis == null) return;
+      hasCost = true;
+      cost += basis;
+      trackedMarket += marketValue(asset);
+    });
+    if (!hasCost) {
+      el.textContent = "";
+      el.className = "muted";
+      return;
+    }
+    var pnl = trackedMarket - cost;
+    var sign = pnl > 0 ? "+" : pnl < 0 ? "−" : "";
+    el.className = "muted " + pnlClass(pnl);
+    el.textContent =
+      "P/L " +
+      sign +
+      money(Math.abs(pnl)) +
+      " vs cost " +
+      money(cost);
+  }
+
+  function renderPnlSummary() {
+    fillPnl(els.pnlSummary, allAssets());
+    var portfolio = selectedPortfolioId && findPortfolio(selectedPortfolioId);
+    fillPnl(els.detailPnl, portfolio ? portfolio.assets : []);
+  }
+
+  function defaultProvider(type) {
+    if (type === "Stocks" || type === "Bonds") return "finnhub";
+    return "coingecko";
+  }
+
+  function defaultCustom(type) {
+    return type === "Cash" || type === "Real Estate" || type === "Other";
+  }
+
+  function isCustomAsset(asset) {
+    if (!asset) return false;
+    if (asset.custom) return true;
+    return !asset.provider && !asset.ticker;
+  }
+
+  function setTickerStatus(message, isError, suggestions) {
+    if (!els.tickerStatus) return;
+    els.tickerStatus.textContent = "";
+    els.tickerStatus.className =
+      "field-hint" + (isError ? " ticker-error" : message ? " ticker-ok" : "");
+    if (message) {
+      var text = document.createElement("span");
+      text.textContent = message;
+      els.tickerStatus.appendChild(text);
+    }
+    (suggestions || []).forEach(function (item) {
+      if (!item || !(item.id || item.symbol)) return;
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "ticker-suggestion";
+      button.textContent =
+        (item.id || item.symbol) + (item.name ? " — " + item.name : "");
+      button.addEventListener("click", function () {
+        els.assetTicker.value = item.id || item.symbol;
+        els.assetTicker.focus();
+        validateTickerField();
+      });
+      els.tickerStatus.appendChild(button);
+    });
+  }
+
+  function syncPriceFields() {
+    var custom = els.assetCustom.checked;
+    els.priceApiFields.hidden = custom;
+    if (custom) setTickerStatus("", false);
+    if (!custom && !els.assetProvider.value) {
+      els.assetProvider.value = defaultProvider(els.assetType.value);
+    }
+  }
+
+  function formatApiError(raw) {
+    var text = String(raw || "").trim();
+    if (!text) return "";
+    var jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        var parsed = JSON.parse(jsonMatch[0]);
+        var inner =
+          parsed.error ||
+          parsed.message ||
+          (parsed.status && parsed.status.error_message) ||
+          parsed.error_message;
+        if (inner) {
+          var http = text.match(/^HTTP \d+/);
+          return (http ? http[0] + " — " : "") + inner;
+        }
+      } catch (err) {}
+    }
+    return text;
+  }
+
+  function fetchJson(url, options) {
+    return fetch(url, options).then(function (response) {
+      return response.text().then(function (text) {
+        var data = {};
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch (err) {
+            if (!response.ok) {
+              throw new Error(text || "HTTP " + response.status);
+            }
+            throw new Error("Invalid JSON from the backend.");
+          }
+        }
+        if (!response.ok) {
+          throw new Error(
+            formatApiError(data.error || data.message) ||
+              "Request failed (HTTP " + response.status + ")."
+          );
+        }
+        return data;
+      });
+    });
+  }
+
+  function lookupTicker(provider, ticker) {
+    var params = new URLSearchParams({
+      provider: provider,
+      ticker: ticker
+    });
+    return fetchJson(API_BASE + "/api/lookup?" + params.toString());
+  }
+
+  function validateTickerField() {
+    if (els.assetCustom.checked) {
+      setTickerStatus("", false);
+      return Promise.resolve({ valid: true, custom: true });
+    }
+    var provider = els.assetProvider.value;
+    var ticker = els.assetTicker.value.trim();
+    if (!provider) {
+      setTickerStatus("Choose CoinGecko or Finnhub.", true);
+      return Promise.resolve({ valid: false });
+    }
+    if (!ticker) {
+      setTickerStatus("Enter a ticker or coin id.", true);
+      return Promise.resolve({ valid: false });
+    }
+    setTickerStatus("Checking ticker…");
+    return lookupTicker(provider, ticker)
+      .then(function (result) {
+        if (result.valid) {
+          if (result.ticker && result.ticker !== ticker) {
+            els.assetTicker.value = result.ticker;
+          }
+          var label = result.name
+            ? result.ticker + " — " + result.name
+            : result.ticker || ticker;
+          setTickerStatus("Found " + label);
+          return result;
+        }
+        setTickerStatus(result.error || "Unknown ticker.", true, result.suggestions);
+        return result;
+      })
+      .catch(function (err) {
+        setTickerStatus(
+          formatApiError(err && err.message) ||
+            "Could not reach the backend to validate this ticker.",
+          true
+        );
+        return { valid: false };
+      });
+  }
+
+  function setPriceStatus(message, isError) {
+    if (!els.priceStatus) return;
+    els.priceStatus.textContent = message || "";
+    els.priceStatus.className =
+      "muted price-status" + (isError && message ? " ticker-error" : "");
+  }
+
+  function checkBackend() {
+    return fetchJson(API_BASE + "/api/health")
+      .then(function (data) {
+        if (!data.finnhub) {
+          setPriceStatus("Backend online. Add FINNHUB_API_KEY in backend/.env.dev to refresh stocks.");
+        } else {
+          setPriceStatus("Backend online.");
+        }
+        return data;
+      })
+      .catch(function (err) {
+        setPriceStatus(
+          (err && err.message
+            ? err.message
+            : "Backend offline.") + " Start it with python backend/server.py",
+          true
+        );
+        return null;
+      });
+  }
+
+  function refreshPrices() {
+    var requests = allAssets()
+      .filter(function (asset) {
+        return !asset.custom && asset.provider && asset.ticker;
+      })
+      .map(function (asset) {
+        return {
+          id: asset.id,
+          provider: asset.provider,
+          ticker: asset.ticker
+        };
+      });
+    if (!requests.length) {
+      setPriceStatus("Add a price source and ticker to an asset first.");
+      return;
+    }
+    setPriceStatus("Refreshing prices...");
+    fetchJson(API_BASE + "/api/quotes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quotes: requests, currency: state.currency })
+    })
+      .then(function (payload) {
+        var byId = {};
+        (payload.quotes || []).forEach(function (quote) {
+          byId[quote.id] = quote;
+        });
+        var errorMessages = [];
+        allAssets().forEach(function (asset) {
+          var quote = byId[asset.id];
+          if (!quote) return;
+          if (typeof quote.price === "number") {
+            asset.lastQuote = {
+              price: quote.price,
+              currency: quote.currency,
+              asOf: quote.asOf,
+              cached: !!quote.cached,
+              error: quote.error || null
+            };
+            if (asset.quantity) {
+              asset.value = asset.quantity * quote.price;
+            }
+          } else if (quote.error) {
+            asset.lastQuote = {
+              price:
+                asset.lastQuote && typeof asset.lastQuote.price === "number"
+                  ? asset.lastQuote.price
+                  : null,
+              currency: quote.currency,
+              asOf: quote.asOf,
+              cached: !!quote.cached,
+              error: quote.error
+            };
+          }
+          if (quote.error) {
+            errorMessages.push(
+              (asset.name || quote.ticker || "Asset") +
+                ": " +
+                formatApiError(quote.error)
+            );
+          }
+        });
+        saveState();
+        render();
+        setPriceStatus(
+          errorMessages.length
+            ? errorMessages.join(" · ")
+            : "Prices updated and stored for today.",
+          errorMessages.length > 0
+        );
+      })
+      .catch(function (err) {
+        setPriceStatus(
+          formatApiError(err && err.message) ||
+            "Could not reach the backend on " + API_BASE + ".",
+          true
+        );
+      });
+  }
+
   function money(value) {
     try {
       return new Intl.NumberFormat(undefined, {
@@ -162,7 +513,7 @@
 
   function sumAssets(assets) {
     return assets.reduce(function (total, asset) {
-      return total + (Number(asset.value) || 0);
+      return total + marketValue(asset);
     }, 0);
   }
 
@@ -350,6 +701,7 @@
     els.overview.hidden = false;
     els.detail.hidden = true;
     els.grandTotal.textContent = money(grandTotal());
+    renderPnlSummary();
 
     if (!state.portfolios.length) {
       els.overviewAllocations.hidden = true;
@@ -421,6 +773,7 @@
       portfolio.assets.length +
       (portfolio.assets.length === 1 ? " asset" : " assets");
     els.portfolioTotal.textContent = money(total);
+    renderPnlSummary();
     renderAllocations(els.detailAllocations, portfolio.assets);
 
     els.assetsEmpty.hidden = portfolio.assets.length > 0;
@@ -463,10 +816,25 @@
           escapeHtml(asset.risk) +
           "</span></td>" +
           '<td class="num">' +
-          valueCell +
+          (asset.lastQuote && typeof asset.lastQuote.price === "number"
+            ? money(asset.lastQuote.price)
+            : "—") +
+          (asset.lastQuote && asset.lastQuote.error
+            ? '<div class="quote-error">' +
+              escapeHtml(formatApiError(asset.lastQuote.error)) +
+              "</div>"
+            : "") +
           "</td>" +
           '<td class="num">' +
-          percent(asset.value, total) +
+          valueCell +
+          "</td>" +
+          '<td class="num ' +
+          pnlClass(assetPnl(asset)) +
+          '">' +
+          formatPnl(asset) +
+          "</td>" +
+          '<td class="num">' +
+          percent(marketValue(asset), total) +
           "</td>" +
           '<td class="actions-col">' +
           '<button type="button" class="btn btn-link" data-edit-asset="' +
@@ -583,9 +951,72 @@
     els.assetRisk.value = asset ? asset.risk : "Medium";
     els.assetValue.value = asset ? asset.value : "";
     els.assetPriceUrl.value = asset ? asset.priceUrl || "" : "";
+    els.assetCustom.checked = asset
+      ? isCustomAsset(asset)
+      : defaultCustom(els.assetType.value);
+    els.assetProvider.value = asset && asset.provider
+      ? asset.provider
+      : defaultProvider(els.assetType.value);
+    els.assetTicker.value = asset ? asset.ticker || "" : "";
+    els.assetQuantity.value = asset && asset.quantity != null ? asset.quantity : "";
+    els.assetEntryPrice.value = asset && asset.entryPrice != null ? asset.entryPrice : "";
+    setTickerStatus("", false);
+    syncPriceFields();
     hideNewPlatformRow();
     els.assetDialog.showModal();
     els.assetName.focus();
+  }
+
+  function commitAsset(payload) {
+    var portfolio = findPortfolio(selectedPortfolioId);
+    if (!portfolio) return;
+    if (editingAssetId) {
+      var existing = portfolio.assets.find(function (asset) {
+        return asset.id === editingAssetId;
+      });
+      if (existing) {
+        var tickerChanged =
+          existing.custom !== payload.custom ||
+          existing.provider !== payload.provider ||
+          existing.ticker !== payload.ticker;
+        existing.name = payload.name;
+        existing.platform = payload.platform;
+        existing.type = payload.type;
+        existing.risk = payload.risk;
+        existing.value = payload.value;
+        existing.priceUrl = payload.priceUrl;
+        existing.custom = payload.custom;
+        existing.provider = payload.provider;
+        existing.ticker = payload.ticker;
+        existing.quantity = payload.quantity;
+        existing.entryPrice = payload.entryPrice;
+        if (tickerChanged) existing.lastQuote = null;
+        if (existing.quantity && existing.lastQuote && existing.lastQuote.price) {
+          existing.value = existing.quantity * existing.lastQuote.price;
+        }
+      }
+    } else {
+      portfolio.assets.push({
+        id: uid(),
+        name: payload.name,
+        platform: payload.platform,
+        type: payload.type,
+        risk: payload.risk,
+        value: payload.value,
+        priceUrl: payload.priceUrl,
+        custom: payload.custom,
+        provider: payload.provider,
+        ticker: payload.ticker,
+        quantity: payload.quantity,
+        entryPrice: payload.entryPrice,
+        lastQuote: null
+      });
+    }
+
+    editingAssetId = null;
+    els.assetDialog.close();
+    saveState();
+    render();
   }
 
   function saveAsset(event) {
@@ -603,44 +1034,38 @@
       return;
     }
 
+    var custom = els.assetCustom.checked;
     var payload = {
       name: els.assetName.value.trim(),
       platform: els.assetPlatform.value.trim(),
       type: els.assetType.value,
       risk: els.assetRisk.value,
       value: value,
-      priceUrl: priceUrl
+      priceUrl: priceUrl,
+      custom: custom,
+      provider: custom ? "" : els.assetProvider.value,
+      ticker: custom ? "" : els.assetTicker.value.trim(),
+      quantity: optionalNumber(els.assetQuantity.value),
+      entryPrice: optionalNumber(els.assetEntryPrice.value)
     };
     if (!payload.name || !payload.platform) return;
 
-    if (editingAssetId) {
-      var existing = portfolio.assets.find(function (asset) {
-        return asset.id === editingAssetId;
-      });
-      if (existing) {
-        existing.name = payload.name;
-        existing.platform = payload.platform;
-        existing.type = payload.type;
-        existing.risk = payload.risk;
-        existing.value = payload.value;
-        existing.priceUrl = payload.priceUrl;
-      }
-    } else {
-      portfolio.assets.push({
-        id: uid(),
-        name: payload.name,
-        platform: payload.platform,
-        type: payload.type,
-        risk: payload.risk,
-        value: payload.value,
-        priceUrl: payload.priceUrl
-      });
+    if (custom) {
+      commitAsset(payload);
+      return;
     }
 
-    editingAssetId = null;
-    els.assetDialog.close();
-    saveState();
-    render();
+    els.assetSubmit.disabled = true;
+    validateTickerField().then(function (result) {
+      els.assetSubmit.disabled = false;
+      if (!result || !result.valid) {
+        els.assetTicker.focus();
+        return;
+      }
+      payload.ticker = result.ticker || payload.ticker;
+      payload.provider = result.provider || payload.provider;
+      commitAsset(payload);
+    });
   }
 
   function deleteAsset(assetId) {
@@ -742,6 +1167,7 @@
       hideNewPlatformRow();
     }
   });
+  document.getElementById("btn-refresh-prices").addEventListener("click", refreshPrices);
   document.getElementById("btn-export").addEventListener("click", exportJson);
   document.getElementById("btn-import").addEventListener("click", function () {
     els.importFile.click();
@@ -755,6 +1181,18 @@
     state.currency = els.currencySelect.value;
     saveState();
     render();
+  });
+  els.assetType.addEventListener("change", function () {
+    if (!els.assetCustom.checked) {
+      els.assetProvider.value = defaultProvider(els.assetType.value);
+    }
+  });
+  els.assetCustom.addEventListener("change", syncPriceFields);
+  els.assetProvider.addEventListener("change", function () {
+    if (els.assetTicker.value.trim()) validateTickerField();
+  });
+  els.assetTicker.addEventListener("blur", function () {
+    if (els.assetTicker.value.trim()) validateTickerField();
   });
   els.assetForm.addEventListener("submit", saveAsset);
   els.portfolioName.addEventListener("change", function () {
@@ -814,4 +1252,5 @@
 
   fillAssetSelects();
   render();
+  checkBackend();
 })();

@@ -1,0 +1,507 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = ROOT.parent
+DB_PATH = ROOT / "data" / "prices.db"
+COINGECKO_URL = "https://api.coingecko.com/api/v3/simple/price"
+COINGECKO_SEARCH_URL = "https://api.coingecko.com/api/v3/search"
+FINNHUB_URL = "https://finnhub.io/api/v1/quote"
+FINNHUB_SEARCH_URL = "https://finnhub.io/api/v1/search"
+HOST = "127.0.0.1"
+PORT = 8000
+
+
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def load_env_files() -> list[str]:
+    loaded = []
+    for name in (".env", ".env.dev", ".env.local"):
+        path = ROOT / name
+        if path.exists():
+            load_env(path)
+            loaded.append(name)
+    return loaded
+
+
+def utc_today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_prices (
+                provider TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                date TEXT NOT NULL,
+                price REAL NOT NULL,
+                currency TEXT NOT NULL,
+                PRIMARY KEY (provider, ticker, date)
+            )
+            """
+        )
+        conn.commit()
+
+
+def json_body(handler: BaseHTTPRequestHandler) -> dict:
+    length = int(handler.headers.get("Content-Length", "0"))
+    raw = handler.rfile.read(length) if length else b"{}"
+    if not raw:
+        return {}
+    return json.loads(raw.decode("utf-8"))
+
+
+def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
+    data = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type")
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def send_file(handler: BaseHTTPRequestHandler, path: Path, content_type: str) -> None:
+    data = path.read_bytes()
+    handler.send_response(200)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def normalize_ticker(provider: str, ticker: str) -> str:
+    value = (ticker or "").strip()
+    if provider == "coingecko":
+        return value.lower()
+    if provider == "finnhub":
+        return value.upper()
+    return value
+
+
+def store_price(provider: str, ticker: str, price: float, currency: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_prices (provider, ticker, date, price, currency)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, ticker, date) DO UPDATE SET
+                price = excluded.price,
+                currency = excluded.currency
+            """,
+            (provider, ticker, utc_today(), price, currency),
+        )
+        conn.commit()
+
+
+def latest_stored(provider: str, ticker: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT price, currency, date
+            FROM daily_prices
+            WHERE provider = ? AND ticker = ?
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            (provider, ticker),
+        ).fetchone()
+    if not row:
+        return None
+    return {"price": row["price"], "currency": row["currency"], "asOf": row["date"], "cached": True}
+
+
+def http_get_json(url: str, headers: dict | None = None) -> dict:
+    request = urllib.request.Request(url, headers=headers or {"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {detail[:200]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(str(exc.reason)) from exc
+
+
+def coingecko_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    api_key = os.getenv("COINGECKO_API_KEY", "").strip()
+    if api_key:
+        headers["x-cg-demo-api-key"] = api_key
+    return headers
+
+
+def fetch_coingecko(tickers: list[str], currency: str) -> dict[str, dict]:
+    ids = ",".join(sorted(set(tickers)))
+    if not ids:
+        return {}
+    params = urllib.parse.urlencode({"ids": ids, "vs_currencies": currency.lower()})
+    payload = http_get_json(f"{COINGECKO_URL}?{params}", coingecko_headers())
+    results = {}
+    vs = currency.lower()
+    for ticker in tickers:
+        price = payload.get(ticker, {}).get(vs)
+        if isinstance(price, (int, float)):
+            results[ticker] = {"price": float(price), "currency": currency.upper()}
+    return results
+
+
+def fetch_finnhub(ticker: str) -> dict:
+    api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing FINNHUB_API_KEY in backend/.env or backend/.env.dev")
+    params = urllib.parse.urlencode({"symbol": ticker, "token": api_key})
+    payload = http_get_json(f"{FINNHUB_URL}?{params}")
+    price = payload.get("c")
+    if not isinstance(price, (int, float)) or price <= 0:
+        raise RuntimeError(f"No Finnhub price for {ticker}")
+    as_of = payload.get("t")
+    return {
+        "price": float(price),
+        "currency": "USD",
+        "asOf": datetime.fromtimestamp(as_of, tz=timezone.utc).isoformat() if as_of else utc_today(),
+    }
+
+
+def coin_suggestion(coin: dict) -> dict:
+    return {
+        "id": coin.get("id") or "",
+        "name": coin.get("name") or "",
+        "symbol": str(coin.get("symbol") or "").upper(),
+    }
+
+
+def lookup_coingecko(ticker: str) -> dict:
+    ticker = ticker.lower()
+    params = urllib.parse.urlencode({"ids": ticker, "vs_currencies": "usd"})
+    payload = http_get_json(f"{COINGECKO_URL}?{params}", coingecko_headers())
+    if ticker in payload and isinstance(payload[ticker].get("usd"), (int, float)):
+        return {
+            "valid": True,
+            "provider": "coingecko",
+            "ticker": ticker,
+            "name": ticker,
+        }
+    search = http_get_json(
+        f"{COINGECKO_SEARCH_URL}?{urllib.parse.urlencode({'query': ticker})}",
+        coingecko_headers(),
+    )
+    coins = search.get("coins") or []
+    exact_id = next(
+        (coin for coin in coins if str(coin.get("id") or "").lower() == ticker),
+        None,
+    )
+    if exact_id:
+        return {
+            "valid": True,
+            "provider": "coingecko",
+            "ticker": exact_id.get("id"),
+            "name": exact_id.get("name"),
+            "symbol": str(exact_id.get("symbol") or "").upper(),
+        }
+    symbol_matches = [
+        coin for coin in coins if str(coin.get("symbol") or "").lower() == ticker
+    ]
+    if len(symbol_matches) == 1:
+        match = symbol_matches[0]
+        return {
+            "valid": True,
+            "provider": "coingecko",
+            "ticker": match.get("id"),
+            "name": match.get("name"),
+            "symbol": str(match.get("symbol") or "").upper(),
+        }
+    return {
+        "valid": False,
+        "provider": "coingecko",
+        "ticker": ticker,
+        "error": f"No CoinGecko coin id '{ticker}'. Use the API id (bitcoin), not the symbol, unless it is unique.",
+        "suggestions": [coin_suggestion(coin) for coin in coins[:5]],
+    }
+
+
+def lookup_finnhub(ticker: str) -> dict:
+    ticker = ticker.upper()
+    api_key = os.getenv("FINNHUB_API_KEY", "").strip()
+    if not api_key:
+        return {
+            "valid": False,
+            "provider": "finnhub",
+            "ticker": ticker,
+            "error": "Missing or invalid FINNHUB_API_KEY in backend/.env.dev",
+        }
+    params = urllib.parse.urlencode({"q": ticker, "token": api_key})
+    payload = http_get_json(f"{FINNHUB_SEARCH_URL}?{params}")
+    results = payload.get("result") or []
+    exact = next(
+        (item for item in results if str(item.get("symbol") or "").upper() == ticker),
+        None,
+    )
+    if exact:
+        return {
+            "valid": True,
+            "provider": "finnhub",
+            "ticker": exact.get("symbol"),
+            "name": exact.get("description"),
+            "symbol": exact.get("symbol"),
+        }
+    return {
+        "valid": False,
+        "provider": "finnhub",
+        "ticker": ticker,
+        "error": f"No Finnhub symbol '{ticker}'.",
+        "suggestions": [
+            {
+                "id": item.get("symbol") or "",
+                "name": item.get("description") or "",
+                "symbol": item.get("symbol") or "",
+            }
+            for item in results[:5]
+        ],
+    }
+
+
+def handle_lookup(query: dict[str, list[str]]) -> dict:
+    provider = (query.get("provider") or [""])[0].strip().lower()
+    ticker = normalize_ticker(provider, (query.get("ticker") or [""])[0])
+    if provider not in {"coingecko", "finnhub"}:
+        return {"valid": False, "error": "Choose CoinGecko or Finnhub."}
+    if not ticker:
+        return {"valid": False, "provider": provider, "error": "Enter a ticker or coin id."}
+    try:
+        if provider == "coingecko":
+            return lookup_coingecko(ticker)
+        return lookup_finnhub(ticker)
+    except RuntimeError as exc:
+        return {
+            "valid": False,
+            "provider": provider,
+            "ticker": ticker,
+            "error": str(exc),
+        }
+
+
+def handle_quotes(body: dict) -> dict:
+    currency = (body.get("currency") or "USD").upper()
+    items = body.get("quotes") or []
+    gecko_ids = [
+        normalize_ticker("coingecko", item.get("ticker", ""))
+        for item in items
+        if item.get("provider") == "coingecko" and str(item.get("ticker", "")).strip()
+    ]
+    gecko_prices = {}
+    gecko_error = None
+    if gecko_ids:
+        try:
+            gecko_prices = fetch_coingecko(gecko_ids, currency)
+        except RuntimeError as exc:
+            gecko_error = str(exc)
+
+    results = []
+    for item in items:
+        provider = str(item.get("provider") or "").strip().lower()
+        ticker = normalize_ticker(provider, str(item.get("ticker") or ""))
+        result = {
+            "id": item.get("id"),
+            "provider": provider,
+            "ticker": ticker,
+            "price": None,
+            "currency": currency,
+            "asOf": utc_today(),
+            "cached": False,
+            "error": None,
+        }
+        if not ticker or provider not in {"coingecko", "finnhub"}:
+            result["error"] = "Set a provider and ticker first."
+            results.append(result)
+            continue
+        try:
+            if provider == "coingecko":
+                if gecko_error:
+                    raise RuntimeError(gecko_error)
+                quote = gecko_prices.get(ticker)
+                if not quote:
+                    raise RuntimeError(f"No CoinGecko price for {ticker}")
+                result.update(quote)
+            else:
+                result.update(fetch_finnhub(ticker))
+            store_price(provider, ticker, result["price"], result["currency"])
+        except RuntimeError as exc:
+            stored = latest_stored(provider, ticker)
+            if stored:
+                result.update(stored)
+                result["error"] = f"{exc} Using last stored price."
+            else:
+                result["error"] = str(exc)
+        results.append(result)
+    return {"quotes": results}
+
+
+def handle_history(query: dict[str, list[str]]) -> dict:
+    provider = (query.get("provider") or [""])[0].strip().lower()
+    ticker = normalize_ticker(provider, (query.get("ticker") or [""])[0])
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT date, price, currency
+            FROM daily_prices
+            WHERE provider = ? AND ticker = ?
+            ORDER BY date
+            """,
+            (provider, ticker),
+        ).fetchall()
+    return {
+        "provider": provider,
+        "ticker": ticker,
+        "points": [dict(row) for row in rows],
+    }
+
+
+def handle_metrics(body: dict) -> dict:
+    holdings_out = []
+    market_total = 0.0
+    tracked_market = 0.0
+    cost_total = 0.0
+    cost_count = 0
+    for item in body.get("holdings") or []:
+        quantity = item.get("quantity")
+        entry_price = item.get("entryPrice")
+        live = item.get("lastPrice")
+        value = float(item.get("value") or 0)
+        market = quantity * live if quantity and live else value
+        cost = quantity * entry_price if quantity and entry_price else None
+        pnl = market - cost if cost is not None else None
+        pnl_percent = (pnl / cost * 100) if pnl is not None and cost else None
+        market_total += market or 0
+        if cost is not None:
+            cost_total += cost
+            cost_count += 1
+            tracked_market += market or 0
+        holdings_out.append(
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "marketValue": market,
+                "costBasis": cost,
+                "pnl": pnl,
+                "pnlPercent": pnl_percent,
+                "price": live,
+            }
+        )
+    pnl = tracked_market - cost_total if cost_count else None
+    return {
+        "currency": body.get("currency") or "USD",
+        "marketValue": market_total,
+        "costBasis": cost_total if cost_count else None,
+        "pnl": pnl,
+        "pnlPercent": (pnl / cost_total * 100) if pnl is not None and cost_total else None,
+        "holdings": holdings_out,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        print("[%s] %s" % (self.log_date_time_string(), format % args))
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/health":
+            send_json(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "finnhub": bool(os.getenv("FINNHUB_API_KEY", "").strip()),
+                    "coingecko": bool(os.getenv("COINGECKO_API_KEY", "").strip()),
+                },
+            )
+            return
+        if parsed.path == "/api/history":
+            send_json(self, 200, handle_history(urllib.parse.parse_qs(parsed.query)))
+            return
+        if parsed.path == "/api/lookup":
+            send_json(self, 200, handle_lookup(urllib.parse.parse_qs(parsed.query)))
+            return
+        files = {
+            "/": (PROJECT / "index.html", "text/html; charset=utf-8"),
+            "/index.html": (PROJECT / "index.html", "text/html; charset=utf-8"),
+            "/app.js": (PROJECT / "app.js", "text/javascript; charset=utf-8"),
+            "/styles.css": (PROJECT / "styles.css", "text/css; charset=utf-8"),
+        }
+        if parsed.path in files:
+            path, content_type = files[parsed.path]
+            send_file(self, path, content_type)
+            return
+        send_json(self, 404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            body = json_body(self)
+        except json.JSONDecodeError:
+            send_json(self, 400, {"error": "Invalid JSON"})
+            return
+        if parsed.path == "/api/quotes":
+            send_json(self, 200, handle_quotes(body))
+            return
+        if parsed.path == "/api/metrics":
+            send_json(self, 200, handle_metrics(body))
+            return
+        send_json(self, 404, {"error": "Not found"})
+
+
+def main() -> None:
+    loaded = load_env_files()
+    init_db()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    env_note = ", ".join(loaded) if loaded else "no .env file"
+    print(f"Portfolio backend on http://{HOST}:{PORT} ({env_note})")
+    print(
+        "Keys loaded: Finnhub=%s CoinGecko=%s"
+        % (
+            "yes" if os.getenv("FINNHUB_API_KEY", "").strip() else "no",
+            "yes" if os.getenv("COINGECKO_API_KEY", "").strip() else "no",
+        )
+    )
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
