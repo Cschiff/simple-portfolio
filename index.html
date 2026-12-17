@@ -13,17 +13,10 @@
         <h1>Portfolios</h1>
       </div>
       <div class="topbar-actions">
-        <label class="field-inline">
+        <p class="field-inline currency-base" title="USD is the money base; values are not FX-converted">
           <span>Currency</span>
-          <select id="currency-select" aria-label="Currency">
-            <option value="USD">USD</option>
-            <option value="EUR">EUR</option>
-            <option value="GBP">GBP</option>
-            <option value="BRL">BRL</option>
-            <option value="CAD">CAD</option>
-            <option value="JPY">JPY</option>
-          </select>
-        </label>
+          <span id="currency-label" aria-label="Currency">USD</span>
+        </p>
         <button type="button" id="btn-refresh-prices" class="btn btn-secondary">Refresh prices</button>
         <label class="field-inline schedule-toggle" title="While this page is open, refresh prices once per local day">
           <input id="daily-refresh-enabled" type="checkbox" />
