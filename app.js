@@ -5,6 +5,10 @@
   var DEFAULT_TYPES = ["Cash", "Stocks", "Bonds", "Crypto", "Real Estate", "Other"];
   var DEFAULT_PLATFORMS = ["Binance", "Nexo", "Interactive Brokers"];
   var RISK_LEVELS = ["Low", "Medium", "High"];
+  /** Client abort budget for quote fetch; backend provider timeout is 20s (F25). */
+  var QUOTE_FETCH_TIMEOUT_MS = 25000;
+  /** Total attempts for timeout failures only — hard errors try once (F25). */
+  var QUOTE_MAX_ATTEMPTS = 3;
   var TYPE_CLASS = {
     Cash: "type-cash",
     Stocks: "type-stocks",
@@ -488,6 +492,45 @@
     });
   }
 
+  /** Client abort and/or backend-tagged timeout — only these use the 3-attempt path (F25). */
+  function isTimeoutError(err) {
+    if (!err) return false;
+    if (err.name === "AbortError" || err.code === "TIMEOUT") return true;
+    var msg = String(err.message || err).toLowerCase();
+    return msg.indexOf("timed out") !== -1 || msg.indexOf("timeout") !== -1;
+  }
+
+  function isQuoteTimeout(quote) {
+    if (!quote) return false;
+    if (quote.timeout === true) return true;
+    return !!(quote.error && isTimeoutError({ message: quote.error }));
+  }
+
+  function fetchJsonWithTimeout(url, options, timeoutMs) {
+    var controller = new AbortController();
+    var ms = timeoutMs || QUOTE_FETCH_TIMEOUT_MS;
+    var timer = setTimeout(function () {
+      controller.abort();
+    }, ms);
+    var opts = Object.assign({}, options || {}, { signal: controller.signal });
+    return fetchJson(url, opts).then(
+      function (data) {
+        clearTimeout(timer);
+        return data;
+      },
+      function (err) {
+        clearTimeout(timer);
+        if (err && err.name === "AbortError") {
+          var timeoutErr = new Error("Request timed out");
+          timeoutErr.name = "AbortError";
+          timeoutErr.code = "TIMEOUT";
+          throw timeoutErr;
+        }
+        throw err;
+      }
+    );
+  }
+
   function lookupTicker(provider, ticker) {
     var params = new URLSearchParams({
       provider: provider,
@@ -583,6 +626,57 @@
       });
   }
 
+  function applyQuoteToAsset(asset, quote) {
+    if (!asset || !quote) return;
+    if (typeof quote.price === "number") {
+      asset.lastQuote = {
+        price: quote.price,
+        currency: quote.currency,
+        asOf: quote.asOf,
+        cached: !!quote.cached,
+        error: quote.error || null
+      };
+      if (asset.quantity) {
+        asset.value = asset.quantity * quote.price;
+      }
+      return;
+    }
+    if (quote.error) {
+      asset.lastQuote = {
+        price:
+          asset.lastQuote && typeof asset.lastQuote.price === "number"
+            ? asset.lastQuote.price
+            : null,
+        currency: quote.currency,
+        asOf: quote.asOf,
+        cached: !!quote.cached,
+        error: quote.error
+      };
+    }
+  }
+
+  function markAssetsQuoteError(requests, message) {
+    var byId = {};
+    allAssets().forEach(function (asset) {
+      byId[asset.id] = asset;
+    });
+    requests.forEach(function (req) {
+      var asset = byId[req.id];
+      if (!asset) return;
+      asset.lastQuote = {
+        price:
+          asset.lastQuote && typeof asset.lastQuote.price === "number"
+            ? asset.lastQuote.price
+            : null,
+        currency:
+          (asset.lastQuote && asset.lastQuote.currency) || state.currency,
+        asOf: (asset.lastQuote && asset.lastQuote.asOf) || null,
+        cached: !!(asset.lastQuote && asset.lastQuote.cached),
+        error: message
+      };
+    });
+  }
+
   function refreshPrices() {
     var requests = allAssets()
       .filter(function (asset) {
@@ -599,68 +693,108 @@
       setPriceStatus("Add a price source and ticker to an asset first.");
       return;
     }
-    setPriceStatus("Refreshing prices...");
-    fetchJson(API_BASE + "/api/quotes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ quotes: requests, currency: state.currency })
-    })
-      .then(function (payload) {
-        var byId = {};
-        (payload.quotes || []).forEach(function (quote) {
-          byId[quote.id] = quote;
-        });
-        var errorMessages = [];
-        allAssets().forEach(function (asset) {
-          var quote = byId[asset.id];
-          if (!quote) return;
-          if (typeof quote.price === "number") {
-            asset.lastQuote = {
-              price: quote.price,
-              currency: quote.currency,
-              asOf: quote.asOf,
-              cached: !!quote.cached,
-              error: quote.error || null
-            };
-            if (asset.quantity) {
-              asset.value = asset.quantity * quote.price;
-            }
-          } else if (quote.error) {
-            asset.lastQuote = {
-              price:
-                asset.lastQuote && typeof asset.lastQuote.price === "number"
-                  ? asset.lastQuote.price
-                  : null,
-              currency: quote.currency,
-              asOf: quote.asOf,
-              cached: !!quote.cached,
-              error: quote.error
-            };
-          }
-          if (quote.error) {
-            errorMessages.push(
-              (asset.name || quote.ticker || "Asset") +
-                ": " +
-                formatApiError(quote.error)
-            );
-          }
-        });
-        saveState();
-        render();
-        setPriceStatus(
-          errorMessages.length
-            ? errorMessages.join(" · ")
-            : "Prices updated and stored for today.",
-          errorMessages.length > 0
-        );
+
+    var assetsById = {};
+    allAssets().forEach(function (asset) {
+      assetsById[asset.id] = asset;
+    });
+    var errorMessages = [];
+    var pending = requests.slice();
+    var attempt = 1;
+
+    function finish() {
+      saveState();
+      render();
+      setPriceStatus(
+        errorMessages.length
+          ? errorMessages.join(" · ")
+          : "Prices updated and stored for today.",
+        errorMessages.length > 0
+      );
+    }
+
+    function pushAssetError(asset, quote, message) {
+      var label =
+        (asset && asset.name) ||
+        (quote && quote.ticker) ||
+        (asset && asset.ticker) ||
+        "Asset";
+      errorMessages.push(label + ": " + formatApiError(message));
+    }
+
+    function runAttempt() {
+      setPriceStatus(
+        attempt === 1
+          ? "Refreshing prices..."
+          : "Refreshing prices (attempt " +
+              attempt +
+              " of " +
+              QUOTE_MAX_ATTEMPTS +
+              ")..."
+      );
+      return fetchJsonWithTimeout(API_BASE + "/api/quotes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quotes: pending, currency: state.currency })
       })
-      .catch(function (err) {
-        setPriceStatus(
-          formatApiError(err && err.message) ||
-            "Could not reach the backend on " + API_BASE + ".",
-          true
-        );
-      });
+        .then(function (payload) {
+          var byId = {};
+          (payload.quotes || []).forEach(function (quote) {
+            byId[quote.id] = quote;
+          });
+          var retryRequests = [];
+          pending.forEach(function (req) {
+            var quote = byId[req.id];
+            var asset = assetsById[req.id];
+            if (!quote) {
+              if (attempt < QUOTE_MAX_ATTEMPTS) {
+                retryRequests.push(req);
+              } else if (asset) {
+                applyQuoteToAsset(asset, {
+                  error: "No quote returned.",
+                  currency: state.currency
+                });
+                pushAssetError(asset, null, "No quote returned.");
+              }
+              return;
+            }
+            if (isQuoteTimeout(quote) && attempt < QUOTE_MAX_ATTEMPTS) {
+              retryRequests.push(req);
+              return;
+            }
+            applyQuoteToAsset(asset, quote);
+            if (quote.error) {
+              pushAssetError(asset, quote, quote.error);
+            }
+          });
+          if (retryRequests.length) {
+            pending = retryRequests;
+            attempt += 1;
+            return runAttempt();
+          }
+          finish();
+        })
+        .catch(function (err) {
+          if (isTimeoutError(err) && attempt < QUOTE_MAX_ATTEMPTS) {
+            attempt += 1;
+            return runAttempt();
+          }
+          var message =
+            formatApiError(err && err.message) ||
+            "Could not reach the backend on " + API_BASE + ".";
+          if (isTimeoutError(err)) {
+            message = "Request timed out after " + QUOTE_MAX_ATTEMPTS + " attempts.";
+          }
+          markAssetsQuoteError(pending, message);
+          pending.forEach(function (req) {
+            var asset = assetsById[req.id];
+            if (asset) pushAssetError(asset, null, message);
+          });
+          finish();
+        });
+    }
+
+    runAttempt();
   }
 
   function money(value) {

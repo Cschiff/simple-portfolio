@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
 import urllib.error
 import urllib.parse
@@ -9,6 +10,10 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+
+class ProviderTimeoutError(RuntimeError):
+    """Provider request timed out — client may retry (F25)."""
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT.parent
@@ -141,6 +146,19 @@ def latest_stored(provider: str, ticker: str) -> dict | None:
     return {"price": row["price"], "currency": row["currency"], "asOf": row["date"], "cached": True}
 
 
+def is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout, ProviderTimeoutError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        text = str(reason).lower()
+        return "timed out" in text or "timeout" in text
+    text = str(exc).lower()
+    return "timed out" in text or "timeout" in text
+
+
 def http_get_json(url: str, headers: dict | None = None) -> dict:
     request = urllib.request.Request(url, headers=headers or {"Accept": "application/json"})
     try:
@@ -150,7 +168,11 @@ def http_get_json(url: str, headers: dict | None = None) -> dict:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code}: {detail[:200]}") from exc
     except urllib.error.URLError as exc:
+        if is_timeout_exception(exc):
+            raise ProviderTimeoutError("Provider request timed out") from exc
         raise RuntimeError(str(exc.reason)) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise ProviderTimeoutError("Provider request timed out") from exc
 
 
 def coingecko_headers() -> dict[str, str]:
@@ -311,6 +333,17 @@ def handle_lookup(query: dict[str, list[str]]) -> dict:
         }
 
 
+def apply_quote_failure(result: dict, exc: Exception) -> None:
+    stored = latest_stored(result["provider"], result["ticker"])
+    if stored:
+        result.update(stored)
+        result["error"] = f"{exc} Using last stored price."
+    else:
+        result["error"] = str(exc)
+    if isinstance(exc, ProviderTimeoutError) or is_timeout_exception(exc):
+        result["timeout"] = True
+
+
 def handle_quotes(body: dict) -> dict:
     currency = (body.get("currency") or "USD").upper()
     items = body.get("quotes") or []
@@ -321,11 +354,16 @@ def handle_quotes(body: dict) -> dict:
     ]
     gecko_prices = {}
     gecko_error = None
+    gecko_timeout = False
     if gecko_ids:
         try:
             gecko_prices = fetch_coingecko(gecko_ids, currency)
+        except ProviderTimeoutError as exc:
+            gecko_error = str(exc)
+            gecko_timeout = True
         except RuntimeError as exc:
             gecko_error = str(exc)
+            gecko_timeout = is_timeout_exception(exc)
 
     results = []
     for item in items:
@@ -340,6 +378,7 @@ def handle_quotes(body: dict) -> dict:
             "asOf": utc_today(),
             "cached": False,
             "error": None,
+            "timeout": False,
         }
         if not ticker or provider not in {"coingecko", "finnhub"}:
             result["error"] = "Set a provider and ticker first."
@@ -348,6 +387,8 @@ def handle_quotes(body: dict) -> dict:
         try:
             if provider == "coingecko":
                 if gecko_error:
+                    if gecko_timeout:
+                        raise ProviderTimeoutError(gecko_error)
                     raise RuntimeError(gecko_error)
                 quote = gecko_prices.get(ticker)
                 if not quote:
@@ -356,13 +397,10 @@ def handle_quotes(body: dict) -> dict:
             else:
                 result.update(fetch_finnhub(ticker))
             store_price(provider, ticker, result["price"], result["currency"])
+        except ProviderTimeoutError as exc:
+            apply_quote_failure(result, exc)
         except RuntimeError as exc:
-            stored = latest_stored(provider, ticker)
-            if stored:
-                result.update(stored)
-                result["error"] = f"{exc} Using last stored price."
-            else:
-                result["error"] = str(exc)
+            apply_quote_failure(result, exc)
         results.append(result)
     return {"quotes": results}
 
