@@ -123,8 +123,20 @@
         </div>
         <label>
           Type
-          <select id="asset-type" name="type" required></select>
+          <div class="field-split">
+            <select id="asset-type" name="type" required></select>
+            <button type="button" id="btn-add-type" class="btn btn-secondary">Add</button>
+          </div>
         </label>
+        <div id="new-type-row" hidden>
+          <label>
+            New type
+            <div class="field-split">
+              <input id="new-type-name" type="text" maxlength="80" autocomplete="off" />
+              <button type="button" id="btn-save-type" class="btn btn-primary">Save</button>
+            </div>
+          </label>
+        </div>
         <label>
           Risk
           <select id="asset-risk" name="risk" required></select>
