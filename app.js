@@ -72,6 +72,10 @@
   var selectedPortfolioId = null;
   var editingAssetId = null;
   var inlineEdit = null;
+  /** null = unknown, true/false after last health check (F27 recovery). */
+  var backendOnline = null;
+  var healthWatchTimer = null;
+  var revalidateInFlight = null;
 
   function uid() {
     if (window.crypto && typeof window.crypto.randomUUID === "function") {
@@ -142,7 +146,9 @@
             ticker: typeof asset.ticker === "string" ? asset.ticker : "",
             quantity: optionalNumber(asset.quantity),
             entryPrice: optionalNumber(asset.entryPrice),
-            lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null
+            lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null,
+            // F27: saved while backend was unreachable; re-checked on recovery
+            tickerUnvalidated: !asset.custom && !!asset.tickerUnvalidated
           };
         })
       };
@@ -267,17 +273,21 @@
     return !asset.provider && !asset.ticker;
   }
 
-  function setTickerStatus(message, isError, suggestions) {
+  function setTickerStatus(message, opts) {
     if (!els.tickerStatus) return;
+    opts = opts || {};
+    var isError = !!opts.error;
+    var isWarning = !!opts.warning && !isError;
     els.tickerStatus.textContent = "";
     els.tickerStatus.className =
-      "field-hint" + (isError ? " ticker-error" : message ? " ticker-ok" : "");
+      "field-hint" +
+      (isError ? " ticker-error" : isWarning ? " ticker-warning" : message ? " ticker-ok" : "");
     if (message) {
       var text = document.createElement("span");
       text.textContent = message;
       els.tickerStatus.appendChild(text);
     }
-    (suggestions || []).forEach(function (item) {
+    (opts.suggestions || []).forEach(function (item) {
       if (!item || !(item.id || item.symbol)) return;
       var button = document.createElement("button");
       button.type = "button";
@@ -293,10 +303,140 @@
     });
   }
 
+  /** Network/unreachable only — HTTP error responses mean the backend answered (F27). */
+  function isBackendUnresponsiveError(err) {
+    if (!err) return true;
+    if (err.name === "TypeError" || err.name === "AbortError") return true;
+    var msg = String(err.message || "").toLowerCase();
+    return (
+      msg.indexOf("failed to fetch") !== -1 ||
+      msg.indexOf("networkerror") !== -1 ||
+      msg.indexOf("load failed") !== -1 ||
+      msg.indexOf("network request failed") !== -1
+    );
+  }
+
+  function hasUnvalidatedTickers() {
+    return allAssets().some(function (asset) {
+      return (
+        asset.tickerUnvalidated &&
+        !asset.custom &&
+        asset.provider &&
+        asset.ticker
+      );
+    });
+  }
+
+  function updateHealthWatch() {
+    if (hasUnvalidatedTickers()) {
+      if (!healthWatchTimer) {
+        healthWatchTimer = setInterval(function () {
+          checkBackend();
+        }, 15000);
+      }
+    } else if (healthWatchTimer) {
+      clearInterval(healthWatchTimer);
+      healthWatchTimer = null;
+    }
+  }
+
+  function revalidateUnvalidatedTickers() {
+    if (revalidateInFlight) return revalidateInFlight;
+
+    var flagged = allAssets().filter(function (asset) {
+      return (
+        asset.tickerUnvalidated &&
+        !asset.custom &&
+        asset.provider &&
+        asset.ticker
+      );
+    });
+    if (!flagged.length) {
+      updateHealthWatch();
+      return Promise.resolve();
+    }
+
+    var invalidNames = [];
+    var stillUnreachable = false;
+    var clearedAny = false;
+
+    revalidateInFlight = Promise.all(
+      flagged.map(function (asset) {
+        return lookupTicker(asset.provider, asset.ticker)
+          .then(function (result) {
+            if (result && result.valid) {
+              asset.tickerUnvalidated = false;
+              clearedAny = true;
+              if (result.ticker) asset.ticker = result.ticker;
+            } else {
+              // Validation completed (backend answered) — clear pending flag once
+              asset.tickerUnvalidated = false;
+              clearedAny = true;
+              invalidNames.push(asset.name || asset.ticker);
+              asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+                error: (result && result.error) || "Unknown ticker."
+              });
+            }
+          })
+          .catch(function (err) {
+            if (isBackendUnresponsiveError(err)) {
+              stillUnreachable = true;
+              return;
+            }
+            asset.tickerUnvalidated = false;
+            clearedAny = true;
+            invalidNames.push(asset.name || asset.ticker);
+            asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+              error: formatApiError(err && err.message) || "Ticker lookup failed."
+            });
+          });
+      })
+    )
+      .then(function () {
+        if (stillUnreachable && !clearedAny) {
+          updateHealthWatch();
+          return;
+        }
+        if (clearedAny) {
+          saveState();
+          render();
+        }
+        updateHealthWatch();
+        if (invalidNames.length) {
+          var list = invalidNames.join(", ");
+          setPriceStatus(
+            "Ticker invalid after backend recovery: " +
+              list +
+              ". Edit or mark Custom.",
+            true
+          );
+          alert(
+            "Ticker validation failed for: " +
+              list +
+              ".\n\nEdit those assets and fix the ticker, or mark them as Custom."
+          );
+        } else if (clearedAny) {
+          setPriceStatus(
+            "Backend online. Previously unvalidated tickers checked OK."
+          );
+        }
+      })
+      .then(
+        function () {
+          revalidateInFlight = null;
+        },
+        function () {
+          revalidateInFlight = null;
+        }
+      );
+
+    return revalidateInFlight;
+  }
+
   function syncPriceFields() {
     var custom = els.assetCustom.checked;
     els.priceApiFields.hidden = custom;
-    if (custom) setTickerStatus("", false);
+    if (custom) setTickerStatus("");
     if (!custom && !els.assetProvider.value) {
       els.assetProvider.value = defaultProvider(els.assetType.value);
     }
@@ -358,17 +498,17 @@
 
   function validateTickerField() {
     if (els.assetCustom.checked) {
-      setTickerStatus("", false);
+      setTickerStatus("");
       return Promise.resolve({ valid: true, custom: true });
     }
     var provider = els.assetProvider.value;
     var ticker = els.assetTicker.value.trim();
     if (!provider) {
-      setTickerStatus("Choose CoinGecko or Finnhub.", true);
+      setTickerStatus("Choose CoinGecko or Finnhub.", { error: true });
       return Promise.resolve({ valid: false });
     }
     if (!ticker) {
-      setTickerStatus("Enter a ticker or coin id.", true);
+      setTickerStatus("Enter a ticker or coin id.", { error: true });
       return Promise.resolve({ valid: false });
     }
     setTickerStatus("Checking ticker…");
@@ -384,14 +524,23 @@
           setTickerStatus("Found " + label);
           return result;
         }
-        setTickerStatus(result.error || "Unknown ticker.", true, result.suggestions);
+        setTickerStatus(result.error || "Unknown ticker.", {
+          error: true,
+          suggestions: result.suggestions
+        });
         return result;
       })
       .catch(function (err) {
+        if (isBackendUnresponsiveError(err)) {
+          setTickerStatus(
+            "Backend unreachable. You can save with a warning; validation will retry when it is back.",
+            { warning: true }
+          );
+          return { valid: false, backendUnresponsive: true };
+        }
         setTickerStatus(
-          formatApiError(err && err.message) ||
-            "Could not reach the backend to validate this ticker.",
-          true
+          formatApiError(err && err.message) || "Ticker lookup failed.",
+          { error: true }
         );
         return { valid: false };
       });
@@ -407,20 +556,29 @@
   function checkBackend() {
     return fetchJson(API_BASE + "/api/health")
       .then(function (data) {
+        backendOnline = true;
         if (!data.finnhub) {
           setPriceStatus("Backend online. Add FINNHUB_API_KEY in backend/.env.dev to refresh stocks.");
         } else {
           setPriceStatus("Backend online.");
         }
+        if (hasUnvalidatedTickers()) {
+          return revalidateUnvalidatedTickers().then(function () {
+            return data;
+          });
+        }
+        updateHealthWatch();
         return data;
       })
       .catch(function (err) {
+        backendOnline = false;
         setPriceStatus(
           (err && err.message
             ? err.message
             : "Backend offline.") + " Start it with python backend/server.py",
           true
         );
+        updateHealthWatch();
         return null;
       });
   }
@@ -824,6 +982,9 @@
               escapeHtml(asset.priceUrl) +
               '" target="_blank" rel="noopener noreferrer">Price</a>'
             : "") +
+          (asset.tickerUnvalidated
+            ? '<div class="ticker-warning-note">Ticker not validated (saved offline)</div>'
+            : "") +
           "</td>" +
           "<td>" +
           escapeHtml((asset.platform || "").trim() || "—") +
@@ -981,8 +1142,14 @@
     els.assetTicker.value = asset ? asset.ticker || "" : "";
     els.assetQuantity.value = asset && asset.quantity != null ? asset.quantity : "";
     els.assetEntryPrice.value = asset && asset.entryPrice != null ? asset.entryPrice : "";
-    setTickerStatus("", false);
+    setTickerStatus("");
     syncPriceFields();
+    if (asset && asset.tickerUnvalidated && !isCustomAsset(asset)) {
+      setTickerStatus(
+        "Saved with warning — ticker not validated yet. Will re-check when the backend is online.",
+        { warning: true }
+      );
+    }
     hideNewPlatformRow();
     els.assetDialog.showModal();
     els.assetName.focus();
@@ -991,6 +1158,7 @@
   function commitAsset(payload) {
     var portfolio = findPortfolio(selectedPortfolioId);
     if (!portfolio) return;
+    var tickerUnvalidated = payload.custom ? false : !!payload.tickerUnvalidated;
     if (editingAssetId) {
       var existing = portfolio.assets.find(function (asset) {
         return asset.id === editingAssetId;
@@ -1011,6 +1179,7 @@
         existing.ticker = payload.ticker;
         existing.quantity = payload.quantity;
         existing.entryPrice = payload.entryPrice;
+        existing.tickerUnvalidated = tickerUnvalidated;
         if (tickerChanged) existing.lastQuote = null;
         if (existing.quantity && existing.lastQuote && existing.lastQuote.price) {
           existing.value = existing.quantity * existing.lastQuote.price;
@@ -1030,7 +1199,8 @@
         ticker: payload.ticker,
         quantity: payload.quantity,
         entryPrice: payload.entryPrice,
-        lastQuote: null
+        lastQuote: null,
+        tickerUnvalidated: tickerUnvalidated
       });
     }
 
@@ -1038,6 +1208,7 @@
     els.assetDialog.close();
     saveState();
     render();
+    updateHealthWatch();
   }
 
   function saveAsset(event) {
@@ -1067,7 +1238,8 @@
       provider: custom ? "" : els.assetProvider.value,
       ticker: custom ? "" : els.assetTicker.value.trim(),
       quantity: optionalNumber(els.assetQuantity.value),
-      entryPrice: optionalNumber(els.assetEntryPrice.value)
+      entryPrice: optionalNumber(els.assetEntryPrice.value),
+      tickerUnvalidated: false
     };
     if (!payload.name || !payload.platform) return;
 
@@ -1079,13 +1251,29 @@
     els.assetSubmit.disabled = true;
     validateTickerField().then(function (result) {
       els.assetSubmit.disabled = false;
-      if (!result || !result.valid) {
+      if (!result) {
         els.assetTicker.focus();
         return;
       }
-      payload.ticker = result.ticker || payload.ticker;
-      payload.provider = result.provider || payload.provider;
-      commitAsset(payload);
+      if (result.valid) {
+        payload.ticker = result.ticker || payload.ticker;
+        payload.provider = result.provider || payload.provider;
+        payload.tickerUnvalidated = false;
+        commitAsset(payload);
+        return;
+      }
+      // F27: save-with-warning only when backend is unreachable
+      if (result.backendUnresponsive) {
+        payload.tickerUnvalidated = true;
+        setPriceStatus(
+          "Saved \"" +
+            payload.name +
+            "\" with ticker warning — will re-check when the backend is back."
+        );
+        commitAsset(payload);
+        return;
+      }
+      els.assetTicker.focus();
     });
   }
 
@@ -1151,6 +1339,8 @@
         selectedPortfolioId = null;
         saveState();
         render();
+        updateHealthWatch();
+        if (hasUnvalidatedTickers()) checkBackend();
       } catch (err) {
         alert("Could not read that JSON file.");
       }
@@ -1281,5 +1471,7 @@
 
   fillAssetSelects();
   render();
-  checkBackend();
+  checkBackend().then(function () {
+    updateHealthWatch();
+  });
 })();
