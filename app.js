@@ -64,7 +64,9 @@
     detailPnl: document.getElementById("detail-pnl"),
     priceStatus: document.getElementById("price-status"),
     newPlatformRow: document.getElementById("new-platform-row"),
-    newPlatformName: document.getElementById("new-platform-name")
+    newPlatformName: document.getElementById("new-platform-name"),
+    newTypeRow: document.getElementById("new-type-row"),
+    newTypeName: document.getElementById("new-type-name")
   };
 
   var API_BASE =
@@ -128,9 +130,7 @@
   function normalizeState(data) {
     var next = defaultState();
     next.currency = typeof data.currency === "string" ? data.currency : "USD";
-    next.assetTypes = Array.isArray(data.assetTypes) && data.assetTypes.length
-      ? data.assetTypes.slice()
-      : DEFAULT_TYPES.slice();
+    next.assetTypes = mergeAssetTypes(data.assetTypes, data.portfolios);
     next.platforms = mergePlatforms(data.platforms, data.portfolios);
     next.portfolios = data.portfolios.map(function (portfolio) {
       return {
@@ -264,11 +264,18 @@
 
   function defaultProvider(type) {
     if (type === "Stocks" || type === "Bonds") return "finnhub";
+    // Unknown / custom types behave like Other: CoinGecko if not custom.
     return "coingecko";
   }
 
   function defaultCustom(type) {
-    return type === "Cash" || type === "Real Estate" || type === "Other";
+    // Unknown / custom types behave like Other: manual value by default.
+    return (
+      type === "Cash" ||
+      type === "Real Estate" ||
+      type === "Other" ||
+      DEFAULT_TYPES.indexOf(type) === -1
+    );
   }
 
   function isCustomAsset(asset) {
@@ -831,12 +838,16 @@
     }, []);
   }
 
-  function addUniquePlatform(list, seen, name) {
+  function addUniqueLabel(list, seen, name) {
     name = (name || "").trim();
     var key = name.toLowerCase();
     if (!name || seen[key]) return;
     seen[key] = true;
     list.push(name);
+  }
+
+  function addUniquePlatform(list, seen, name) {
+    addUniqueLabel(list, seen, name);
   }
 
   function mergePlatforms(saved, portfolios) {
@@ -856,8 +867,29 @@
     return list;
   }
 
+  function mergeAssetTypes(saved, portfolios) {
+    var list = [];
+    var seen = {};
+    DEFAULT_TYPES.forEach(function (name) {
+      addUniqueLabel(list, seen, name);
+    });
+    (Array.isArray(saved) ? saved : []).forEach(function (name) {
+      addUniqueLabel(list, seen, name);
+    });
+    (Array.isArray(portfolios) ? portfolios : []).forEach(function (portfolio) {
+      (portfolio.assets || []).forEach(function (asset) {
+        addUniqueLabel(list, seen, asset.type);
+      });
+    });
+    return list;
+  }
+
   function allPlatforms() {
     return mergePlatforms(state.platforms, state.portfolios);
+  }
+
+  function allAssetTypes() {
+    return mergeAssetTypes(state.assetTypes, state.portfolios);
   }
 
   function knownPlatforms() {
@@ -913,7 +945,7 @@
   }
 
   function renderAllocations(target, assets) {
-    var typeItems = allocation(assets, "type", state.assetTypes);
+    var typeItems = allocation(assets, "type", allAssetTypes());
     var riskItems = allocation(assets, "risk", RISK_LEVELS);
     var platformItems = allocation(assets, "platform", knownPlatforms().concat(["Unspecified"]));
     target.innerHTML =
@@ -1018,7 +1050,7 @@
     els.portfolioGrid.innerHTML = state.portfolios
       .map(function (portfolio) {
         var total = sumAssets(portfolio.assets);
-        var typeItems = allocation(portfolio.assets, "type", state.assetTypes);
+        var typeItems = allocation(portfolio.assets, "type", allAssetTypes());
         var riskItems = allocation(portfolio.assets, "risk", RISK_LEVELS);
         return (
           '<button type="button" class="card" data-open="' +
@@ -1177,7 +1209,8 @@
     var currentType = els.assetType.value;
     var currentRisk = els.assetRisk.value;
     var currentPlatform = els.assetPlatform.value;
-    els.assetType.innerHTML = state.assetTypes
+    var types = allAssetTypes();
+    els.assetType.innerHTML = types
       .map(function (type) {
         return "<option value=\"" + escapeHtml(type) + "\">" + escapeHtml(type) + "</option>";
       })
@@ -1203,6 +1236,11 @@
     els.newPlatformName.value = "";
   }
 
+  function hideNewTypeRow() {
+    els.newTypeRow.hidden = true;
+    els.newTypeName.value = "";
+  }
+
   function saveNewPlatform() {
     var name = els.newPlatformName.value.trim();
     if (!name) {
@@ -1222,6 +1260,34 @@
       els.assetPlatform.value = name;
     }
     hideNewPlatformRow();
+  }
+
+  function saveNewType() {
+    var name = els.newTypeName.value.trim();
+    if (!name) {
+      els.newTypeName.focus();
+      return;
+    }
+    var existing = allAssetTypes().find(function (type) {
+      return type.toLowerCase() === name.toLowerCase();
+    });
+    if (existing) {
+      fillAssetSelects();
+      els.assetType.value = existing;
+    } else {
+      state.assetTypes.push(name);
+      saveState();
+      fillAssetSelects();
+      els.assetType.value = name;
+    }
+    if (!editingAssetId) {
+      els.assetCustom.checked = defaultCustom(els.assetType.value);
+      syncPriceFields();
+    }
+    if (!els.assetCustom.checked) {
+      els.assetProvider.value = defaultProvider(els.assetType.value);
+    }
+    hideNewTypeRow();
   }
 
   function addPortfolio() {
@@ -1263,7 +1329,7 @@
     els.assetDialogTitle.textContent = asset ? "Edit asset" : "Add asset";
     els.assetName.value = asset ? asset.name : "";
     els.assetPlatform.value = asset && asset.platform ? asset.platform : "";
-    els.assetType.value = asset ? asset.type : state.assetTypes[0];
+    els.assetType.value = asset ? asset.type : allAssetTypes()[0];
     els.assetRisk.value = asset ? asset.risk : "Medium";
     els.assetValue.value = asset ? asset.value : "";
     els.assetPriceUrl.value = asset ? asset.priceUrl || "" : "";
@@ -1285,6 +1351,7 @@
       );
     }
     hideNewPlatformRow();
+    hideNewTypeRow();
     els.assetDialog.showModal();
     els.assetName.focus();
   }
@@ -1495,6 +1562,7 @@
   });
   document.getElementById("btn-asset-cancel").addEventListener("click", function () {
     hideNewPlatformRow();
+    hideNewTypeRow();
     els.assetDialog.close();
   });
   document.getElementById("btn-add-platform").addEventListener("click", function () {
@@ -1510,6 +1578,21 @@
     if (event.key === "Escape") {
       event.preventDefault();
       hideNewPlatformRow();
+    }
+  });
+  document.getElementById("btn-add-type").addEventListener("click", function () {
+    els.newTypeRow.hidden = false;
+    els.newTypeName.focus();
+  });
+  document.getElementById("btn-save-type").addEventListener("click", saveNewType);
+  els.newTypeName.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveNewType();
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      hideNewTypeRow();
     }
   });
   document.getElementById("btn-refresh-prices").addEventListener("click", refreshPrices);
@@ -1528,6 +1611,10 @@
     render();
   });
   els.assetType.addEventListener("change", function () {
+    if (!editingAssetId) {
+      els.assetCustom.checked = defaultCustom(els.assetType.value);
+      syncPriceFields();
+    }
     if (!els.assetCustom.checked) {
       els.assetProvider.value = defaultProvider(els.assetType.value);
     }
