@@ -37,7 +37,7 @@
     overviewAllocations: document.getElementById("overview-allocations"),
     portfolioGrid: document.getElementById("portfolio-grid"),
     overviewEmpty: document.getElementById("overview-empty"),
-    currencySelect: document.getElementById("currency-select"),
+    currencyLabel: document.getElementById("currency-label"),
     importFile: document.getElementById("import-file"),
     portfolioName: document.getElementById("portfolio-name"),
     detailMeta: document.getElementById("detail-meta"),
@@ -157,7 +157,8 @@
 
   function normalizeState(data) {
     var next = defaultState();
-    next.currency = typeof data.currency === "string" ? data.currency : "USD";
+    // F10: USD is the only money base; coerce older imports (EUR/GBP/…) to USD without FX.
+    next.currency = "USD";
     next.dailyRefreshEnabled = !!data.dailyRefreshEnabled;
     next.lastDailyRefreshDate = normalizeDailyRefreshDate(data.lastDailyRefreshDate);
     next.assetTypes = mergeAssetTypes(data.assetTypes, data.portfolios);
@@ -706,7 +707,7 @@
             ? asset.lastQuote.price
             : null,
         currency:
-          (asset.lastQuote && asset.lastQuote.currency) || state.currency,
+          (asset.lastQuote && asset.lastQuote.currency) || "USD",
         asOf: (asset.lastQuote && asset.lastQuote.asOf) || null,
         cached: !!(asset.lastQuote && asset.lastQuote.cached),
         error: message
@@ -772,7 +773,7 @@
       return fetchJsonWithTimeout(API_BASE + "/api/quotes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ quotes: pending, currency: state.currency })
+        body: JSON.stringify({ quotes: pending, currency: "USD" })
       })
         .then(function (payload) {
           var byId = {};
@@ -789,7 +790,7 @@
               } else if (asset) {
                 applyQuoteToAsset(asset, {
                   error: "No quote returned.",
-                  currency: state.currency
+                  currency: "USD"
                 });
                 pushAssetError(asset, null, "No quote returned.");
               }
@@ -873,10 +874,10 @@
     try {
       return new Intl.NumberFormat(undefined, {
         style: "currency",
-        currency: state.currency
+        currency: "USD"
       }).format(value || 0);
     } catch (err) {
-      return (value || 0).toFixed(2) + " " + state.currency;
+      return (value || 0).toFixed(2) + " USD";
     }
   }
 
@@ -1087,7 +1088,11 @@
   }
 
   function render() {
-    els.currencySelect.value = state.currency;
+    if (els.currencyLabel) {
+      els.currencyLabel.textContent = "USD";
+    }
+    // Keep stored preference locked to USD (F10); do not FX-convert asset values.
+    state.currency = "USD";
     if (els.dailyRefreshEnabled) {
       els.dailyRefreshEnabled.checked = !!state.dailyRefreshEnabled;
     }
@@ -1685,11 +1690,6 @@
     var file = event.target.files && event.target.files[0];
     importJson(file);
     event.target.value = "";
-  });
-  els.currencySelect.addEventListener("change", function () {
-    state.currency = els.currencySelect.value;
-    saveState();
-    render();
   });
   els.assetType.addEventListener("change", function () {
     if (!editingAssetId) {

@@ -109,6 +109,16 @@ h1 {
   font-size: 0.9rem;
 }
 
+.currency-base {
+  margin: 0;
+}
+
+.currency-base #currency-label {
+  color: var(--text);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
 .schedule-toggle {
   user-select: none;
   cursor: pointer;
