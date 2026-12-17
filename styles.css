@@ -109,6 +109,18 @@ h1 {
   font-size: 0.9rem;
 }
 
+.schedule-toggle {
+  user-select: none;
+  cursor: pointer;
+}
+
+.schedule-toggle input {
+  accent-color: var(--primary);
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+}
+
 .field-inline select,
 .name-input,
 .asset-table input,
