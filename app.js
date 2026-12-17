@@ -179,6 +179,16 @@
     return Number(asset.value) || 0;
   }
 
+  /** Live-priced rows use quantity × lastQuote; inline value edit is disabled (F4). */
+  function isLivePriced(asset) {
+    if (!asset || asset.custom) return false;
+    return Boolean(
+      asset.quantity &&
+        asset.lastQuote &&
+        typeof asset.lastQuote.price === "number"
+    );
+  }
+
   function costBasis(asset) {
     if (asset.quantity && asset.entryPrice) {
       return asset.quantity * asset.entryPrice;
@@ -783,17 +793,28 @@
           inlineEdit &&
           inlineEdit.portfolioId === portfolio.id &&
           inlineEdit.assetId === asset.id;
-        var valueCell = isEditing
-          ? '<input class="value-input" data-inline-value="' +
+        var livePriced = isLivePriced(asset);
+        var valueCell;
+        if (livePriced) {
+          valueCell =
+            '<span class="value-static" title="Live-priced — switch to Custom to edit value">' +
+            money(marketValue(asset)) +
+            "</span>";
+        } else if (isEditing) {
+          valueCell =
+            '<input class="value-input" data-inline-value="' +
             escapeHtml(asset.id) +
             '" type="number" min="0" step="0.01" value="' +
             asset.value +
-            '">'
-          : '<button type="button" class="value-btn" data-edit-value="' +
+            '">';
+        } else {
+          valueCell =
+            '<button type="button" class="value-btn" data-edit-value="' +
             escapeHtml(asset.id) +
             '">' +
             money(asset.value) +
             "</button>";
+        }
         return (
           "<tr>" +
           "<td>" +
@@ -1090,7 +1111,7 @@
       return item.id === inlineEdit.assetId;
     });
     inlineEdit = null;
-    if (!asset) {
+    if (!asset || isLivePriced(asset)) {
       render();
       return;
     }
@@ -1217,9 +1238,17 @@
     var editAsset = event.target.closest("[data-edit-asset]");
     var deleteBtn = event.target.closest("[data-delete-asset]");
     if (editValue) {
+      var editAssetId = editValue.getAttribute("data-edit-value");
+      var portfolioForEdit = findPortfolio(selectedPortfolioId);
+      var assetForEdit = portfolioForEdit
+        ? portfolioForEdit.assets.find(function (item) {
+            return item.id === editAssetId;
+          })
+        : null;
+      if (!assetForEdit || isLivePriced(assetForEdit)) return;
       inlineEdit = {
         portfolioId: selectedPortfolioId,
-        assetId: editValue.getAttribute("data-edit-value")
+        assetId: editAssetId
       };
       render();
       return;

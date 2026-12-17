@@ -459,6 +459,12 @@ main {
   color: inherit;
 }
 
+.value-static {
+  font-weight: 600;
+  color: var(--muted);
+  cursor: default;
+}
+
 .value-input {
   width: 140px;
   text-align: right;
