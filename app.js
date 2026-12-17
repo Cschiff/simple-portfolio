@@ -9,6 +9,8 @@
   var QUOTE_FETCH_TIMEOUT_MS = 25000;
   /** Total attempts for timeout failures only — hard errors try once (F25). */
   var QUOTE_MAX_ATTEMPTS = 3;
+  /** Coarse same-day check while the page stays open (F28); not frequent polling. */
+  var DAILY_REFRESH_CHECK_MS = 60 * 60 * 1000;
   var TYPE_CLASS = {
     Cash: "type-cash",
     Stocks: "type-stocks",
@@ -63,6 +65,7 @@
     pnlSummary: document.getElementById("pnl-summary"),
     detailPnl: document.getElementById("detail-pnl"),
     priceStatus: document.getElementById("price-status"),
+    dailyRefreshEnabled: document.getElementById("daily-refresh-enabled"),
     newPlatformRow: document.getElementById("new-platform-row"),
     newPlatformName: document.getElementById("new-platform-name"),
     newTypeRow: document.getElementById("new-type-row"),
@@ -81,6 +84,8 @@
   /** null = unknown, true/false after last health check (F27 recovery). */
   var backendOnline = null;
   var healthWatchTimer = null;
+  var dailyRefreshTimer = null;
+  var dailyRefreshInFlight = false;
   var revalidateInFlight = null;
 
   function uid() {
@@ -96,8 +101,31 @@
       currency: "USD",
       assetTypes: DEFAULT_TYPES.slice(),
       platforms: DEFAULT_PLATFORMS.slice(),
+      // F28: optional daily schedule (off by default); last run is local YYYY-MM-DD
+      dailyRefreshEnabled: false,
+      lastDailyRefreshDate: null,
       portfolios: []
     };
+  }
+
+  function localDateString(date) {
+    var d = date || new Date();
+    var month = d.getMonth() + 1;
+    var day = d.getDate();
+    return (
+      d.getFullYear() +
+      "-" +
+      (month < 10 ? "0" : "") +
+      month +
+      "-" +
+      (day < 10 ? "0" : "") +
+      day
+    );
+  }
+
+  function normalizeDailyRefreshDate(value) {
+    if (typeof value !== "string") return null;
+    return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
   }
 
   function isValidState(data) {
@@ -130,6 +158,8 @@
   function normalizeState(data) {
     var next = defaultState();
     next.currency = typeof data.currency === "string" ? data.currency : "USD";
+    next.dailyRefreshEnabled = !!data.dailyRefreshEnabled;
+    next.lastDailyRefreshDate = normalizeDailyRefreshDate(data.lastDailyRefreshDate);
     next.assetTypes = mergeAssetTypes(data.assetTypes, data.portfolios);
     next.platforms = mergePlatforms(data.platforms, data.portfolios);
     next.portfolios = data.portfolios.map(function (portfolio) {
@@ -804,6 +834,41 @@
     runAttempt();
   }
 
+  /** F28: one scheduled refresh per local day while the page is open (reuses F25). */
+  function maybeRunDailyRefresh() {
+    if (!state.dailyRefreshEnabled) return;
+    if (dailyRefreshInFlight) return;
+    if (backendOnline !== true) return;
+    var today = localDateString();
+    if (state.lastDailyRefreshDate === today) return;
+
+    dailyRefreshInFlight = true;
+    state.lastDailyRefreshDate = today;
+    saveState();
+    try {
+      refreshPrices();
+    } finally {
+      dailyRefreshInFlight = false;
+    }
+  }
+
+  function updateDailyRefreshWatch() {
+    if (state.dailyRefreshEnabled) {
+      if (!dailyRefreshTimer) {
+        dailyRefreshTimer = setInterval(function () {
+          if (!state.dailyRefreshEnabled) return;
+          if (state.lastDailyRefreshDate === localDateString()) return;
+          checkBackend().then(function () {
+            maybeRunDailyRefresh();
+          });
+        }, DAILY_REFRESH_CHECK_MS);
+      }
+    } else if (dailyRefreshTimer) {
+      clearInterval(dailyRefreshTimer);
+      dailyRefreshTimer = null;
+    }
+  }
+
   function money(value) {
     try {
       return new Intl.NumberFormat(undefined, {
@@ -1023,6 +1088,9 @@
 
   function render() {
     els.currencySelect.value = state.currency;
+    if (els.dailyRefreshEnabled) {
+      els.dailyRefreshEnabled.checked = !!state.dailyRefreshEnabled;
+    }
     if (selectedPortfolioId && findPortfolio(selectedPortfolioId)) {
       renderDetail();
     } else {
@@ -1541,7 +1609,9 @@
         saveState();
         render();
         updateHealthWatch();
+        updateDailyRefreshWatch();
         if (hasUnvalidatedTickers()) checkBackend();
+        maybeRunDailyRefresh();
       } catch (err) {
         alert("Could not read that JSON file.");
       }
@@ -1596,6 +1666,17 @@
     }
   });
   document.getElementById("btn-refresh-prices").addEventListener("click", refreshPrices);
+  if (els.dailyRefreshEnabled) {
+    els.dailyRefreshEnabled.addEventListener("change", function () {
+      state.dailyRefreshEnabled = !!els.dailyRefreshEnabled.checked;
+      saveState();
+      updateDailyRefreshWatch();
+      if (!state.dailyRefreshEnabled) return;
+      checkBackend().then(function () {
+        maybeRunDailyRefresh();
+      });
+    });
+  }
   document.getElementById("btn-export").addEventListener("click", exportJson);
   document.getElementById("btn-import").addEventListener("click", function () {
     els.importFile.click();
@@ -1692,7 +1773,9 @@
 
   fillAssetSelects();
   render();
+  updateDailyRefreshWatch();
   checkBackend().then(function () {
     updateHealthWatch();
+    maybeRunDailyRefresh();
   });
 })();
