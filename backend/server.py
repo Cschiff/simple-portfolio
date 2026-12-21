@@ -501,6 +501,7 @@ class Handler(BaseHTTPRequestHandler):
             "/": (PROJECT / "index.html", "text/html; charset=utf-8"),
             "/index.html": (PROJECT / "index.html", "text/html; charset=utf-8"),
             "/app.js": (PROJECT / "app.js", "text/javascript; charset=utf-8"),
+            "/orders.js": (PROJECT / "orders.js", "text/javascript; charset=utf-8"),
             "/styles.css": (PROJECT / "styles.css", "text/css; charset=utf-8"),
         }
         if parsed.path in files:
