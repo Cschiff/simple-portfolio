@@ -36,6 +36,7 @@
             <p class="muted">Net worth</p>
             <p id="grand-total" class="hero-number">$0.00</p>
             <p id="pnl-summary" class="muted"></p>
+            <p id="overview-indicators" class="muted indicator-line" hidden></p>
           </div>
           <button type="button" id="btn-add-portfolio" class="btn btn-primary">New portfolio</button>
         </div>
@@ -60,11 +61,13 @@
             <div class="detail-totals">
               <p id="portfolio-total" class="hero-number">$0.00</p>
               <p id="detail-pnl" class="muted"></p>
+              <p id="detail-indicators" class="muted indicator-line" hidden></p>
             </div>
             <button type="button" id="btn-delete-portfolio" class="btn btn-danger">Delete portfolio</button>
           </div>
         </div>
         <div id="detail-allocations" class="allocation-grid"></div>
+        <div id="portfolio-indicators" class="indicator-grid" hidden></div>
         <div class="panel">
           <div class="panel-header">
             <h2>Assets</h2>
@@ -81,6 +84,7 @@
                   <th class="num">Price</th>
                   <th class="num">Value</th>
                   <th class="num">P/L<br /><span class="th-sub">Unrealized / realized</span></th>
+                  <th class="num">Cost weight<br /><span class="th-sub">Remaining cost</span></th>
                   <th class="num">Share</th>
                   <th class="actions-col"><span class="sr-only">Actions</span></th>
                 </tr>
@@ -209,6 +213,7 @@
           </div>
           <button type="button" id="btn-history-add-order" class="btn btn-primary">Add order</button>
         </div>
+        <div id="history-indicators" class="indicator-grid history-indicators" hidden></div>
         <div class="table-wrap">
           <table class="asset-table">
             <thead>

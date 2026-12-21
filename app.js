@@ -81,6 +81,10 @@
     assetSubmit: document.querySelector("#asset-form button[type='submit']"),
     pnlSummary: document.getElementById("pnl-summary"),
     detailPnl: document.getElementById("detail-pnl"),
+    overviewIndicators: document.getElementById("overview-indicators"),
+    detailIndicators: document.getElementById("detail-indicators"),
+    portfolioIndicators: document.getElementById("portfolio-indicators"),
+    historyIndicators: document.getElementById("history-indicators"),
     priceStatus: document.getElementById("price-status"),
     dailyRefreshEnabled: document.getElementById("daily-refresh-enabled"),
     newPlatformRow: document.getElementById("new-platform-row"),
@@ -839,6 +843,43 @@
     return sign + money(Math.abs(value));
   }
 
+  function formatWinRate(value) {
+    if (value == null || !isFinite(value)) return "—";
+    return (value * 100).toFixed(1) + "%";
+  }
+
+  function formatAhpDays(value) {
+    if (value == null || !isFinite(value)) return "—";
+    return value.toFixed(1) + "d";
+  }
+
+  function formatCostWeight(value) {
+    if (value == null || !isFinite(value)) return "—";
+    return (value * 100).toFixed(1) + "%";
+  }
+
+  function formatAverageBuy(value) {
+    if (value == null || !isFinite(value)) return "—";
+    return money(value);
+  }
+
+  function formatNetInvestment(value, hasOrders) {
+    if (!hasOrders || value == null || !isFinite(value)) return "—";
+    return money(value);
+  }
+
+  function indicatorItem(label, valueHtml, indicatorId) {
+    return (
+      '<div class="indicator-item"' +
+      (indicatorId ? ' data-indicator="' + escapeHtml(indicatorId) + '"' : "") +
+      '><div class="indicator-label">' +
+      escapeHtml(label) +
+      '</div><div class="indicator-value">' +
+      valueHtml +
+      "</div></div>"
+    );
+  }
+
   function formatPnl(asset) {
     if (!hasAssetOrders(asset)) return "—";
     var result = assetOrderResult(asset);
@@ -856,6 +897,41 @@
       formatSignedMoney(result.realizedPnl) +
       "</div></div>"
     );
+  }
+
+  function formatAssetRowIndicators(asset) {
+    if (!hasAssetOrders(asset)) {
+      return '<div class="asset-indicators">No orders yet</div>';
+    }
+    var result = assetOrderResult(asset);
+    if (!result) return "";
+    return (
+      '<div class="asset-indicators" data-asset-indicators="' +
+      escapeHtml(asset.id) +
+      '">' +
+      "<div>Avg buy " +
+      escapeHtml(formatAverageBuy(result.averageBuyPrice)) +
+      " · Cost wt " +
+      escapeHtml(formatCostWeight(result.costWeight)) +
+      "</div>" +
+      "<div>Net " +
+      escapeHtml(formatNetInvestment(result.netInvestment, true)) +
+      " · Win " +
+      escapeHtml(formatWinRate(result.winRate)) +
+      "</div>" +
+      "<div>AHP closed " +
+      escapeHtml(formatAhpDays(result.ahpClosedDays)) +
+      " · open " +
+      escapeHtml(formatAhpDays(result.ahpOpenDays)) +
+      "</div></div>"
+    );
+  }
+
+  function formatAssetCostWeight(asset) {
+    if (!hasAssetOrders(asset)) return "—";
+    var result = assetOrderResult(asset);
+    if (!result) return "—";
+    return formatCostWeight(result.costWeight);
   }
 
   function fillPnl(el, rollup, assets) {
@@ -896,6 +972,164 @@
         : null,
       portfolio ? portfolio.assets : []
     );
+  }
+
+  function fillCompactIndicators(el, rollup, assets) {
+    if (!el) return;
+    var hasAssets = !!(assets && assets.length);
+    if (!hasAssets) {
+      el.hidden = true;
+      el.innerHTML = "";
+      return;
+    }
+    var hasOrders = assets.some(hasAssetOrders);
+    el.hidden = false;
+    el.className = "muted indicator-line";
+    el.innerHTML =
+      "<span>Net investment " +
+      escapeHtml(formatNetInvestment(rollup && rollup.netInvestment, hasOrders)) +
+      "</span>" +
+      "<span>Win rate " +
+      escapeHtml(formatWinRate(hasOrders ? rollup && rollup.winRate : null)) +
+      "</span>";
+  }
+
+  function pnlValueHtml(value, hasOrders) {
+    if (!hasOrders) return "—";
+    return (
+      '<span class="' +
+      pnlClass(value) +
+      '">' +
+      escapeHtml(formatSignedMoney(value)) +
+      "</span>"
+    );
+  }
+
+  function fillRollupGrid(el, rollup, assets) {
+    if (!el) return;
+    if (!(assets && assets.length)) {
+      el.hidden = true;
+      el.innerHTML = "";
+      return;
+    }
+    var hasOrders = assets.some(hasAssetOrders);
+    el.hidden = false;
+    el.innerHTML =
+      indicatorItem(
+        "Remaining cost",
+        escapeHtml(hasOrders ? money((rollup && rollup.remainingCostBasis) || 0) : "—"),
+        "remaining-cost"
+      ) +
+      indicatorItem(
+        "Net investment",
+        escapeHtml(formatNetInvestment(rollup && rollup.netInvestment, hasOrders)),
+        "net-investment"
+      ) +
+      indicatorItem(
+        "Win rate",
+        escapeHtml(formatWinRate(hasOrders ? rollup && rollup.winRate : null)),
+        "win-rate"
+      ) +
+      indicatorItem(
+        "AHP closed",
+        escapeHtml(formatAhpDays(hasOrders ? rollup && rollup.ahpClosedDays : null)),
+        "ahp-closed"
+      ) +
+      indicatorItem(
+        "AHP open",
+        escapeHtml(formatAhpDays(hasOrders ? rollup && rollup.ahpOpenDays : null)),
+        "ahp-open"
+      ) +
+      indicatorItem(
+        "Unrealized P/L",
+        pnlValueHtml(rollup && rollup.unrealizedPnl, hasOrders),
+        "unrealized-pnl"
+      ) +
+      indicatorItem(
+        "Realized P/L",
+        pnlValueHtml(rollup && rollup.realizedPnl, hasOrders),
+        "realized-pnl"
+      );
+  }
+
+  function fillAssetIndicatorGrid(el, asset) {
+    if (!el) return;
+    if (!asset) {
+      el.hidden = true;
+      el.innerHTML = "";
+      return;
+    }
+    var hasOrders = hasAssetOrders(asset);
+    var result = hasOrders ? assetOrderResult(asset) : null;
+    el.hidden = false;
+    el.innerHTML =
+      indicatorItem(
+        "Average buy",
+        escapeHtml(formatAverageBuy(result && result.averageBuyPrice)),
+        "average-buy"
+      ) +
+      indicatorItem(
+        "Remaining cost",
+        escapeHtml(hasOrders ? money((result && result.remainingCostBasis) || 0) : "—"),
+        "remaining-cost"
+      ) +
+      indicatorItem(
+        "Cost weight",
+        escapeHtml(formatCostWeight(result && result.costWeight)),
+        "cost-weight"
+      ) +
+      indicatorItem(
+        "Net investment",
+        escapeHtml(formatNetInvestment(result && result.netInvestment, hasOrders)),
+        "net-investment"
+      ) +
+      indicatorItem(
+        "Win rate",
+        escapeHtml(formatWinRate(hasOrders ? result && result.winRate : null)),
+        "win-rate"
+      ) +
+      indicatorItem(
+        "AHP closed",
+        escapeHtml(formatAhpDays(result && result.ahpClosedDays)),
+        "ahp-closed"
+      ) +
+      indicatorItem(
+        "AHP open",
+        escapeHtml(formatAhpDays(result && result.ahpOpenDays)),
+        "ahp-open"
+      ) +
+      indicatorItem(
+        "Unrealized P/L",
+        pnlValueHtml(result && result.unrealizedPnl, hasOrders),
+        "unrealized-pnl"
+      ) +
+      indicatorItem(
+        "Realized P/L",
+        pnlValueHtml(result && result.realizedPnl, hasOrders),
+        "realized-pnl"
+      );
+  }
+
+  function renderScopeIndicators() {
+    var overviewAssets = allAssets();
+    var overviewRollup = state.orderResults && state.orderResults.overview;
+    fillCompactIndicators(els.overviewIndicators, overviewRollup, overviewAssets);
+
+    var portfolio = selectedPortfolioId && findPortfolio(selectedPortfolioId);
+    var portfolioRollup =
+      portfolio && state.orderResults && state.orderResults.byPortfolioId
+        ? state.orderResults.byPortfolioId[portfolio.id]
+        : null;
+    var portfolioAssets = portfolio ? portfolio.assets : [];
+    fillCompactIndicators(els.detailIndicators, portfolioRollup, portfolioAssets);
+    fillRollupGrid(els.portfolioIndicators, portfolioRollup, portfolioAssets);
+  }
+
+  function ensureFreshOrderResults() {
+    var today = localDateString();
+    if (!state.orderResults || state.orderResults.asOfDate !== today) {
+      recomputeOrderResults(state);
+    }
   }
 
   function defaultProvider(type) {
@@ -1700,6 +1934,7 @@
     if (els.dailyRefreshEnabled) {
       els.dailyRefreshEnabled.checked = !!state.dailyRefreshEnabled;
     }
+    ensureFreshOrderResults();
     if (selectedPortfolioId && findPortfolio(selectedPortfolioId)) {
       renderDetail();
     } else {
@@ -1716,11 +1951,16 @@
     els.detail.hidden = true;
     els.grandTotal.textContent = money(grandTotal());
     renderPnlSummary();
+    renderScopeIndicators();
 
     if (!state.portfolios.length) {
       els.overviewAllocations.hidden = true;
       els.portfolioGrid.innerHTML = "";
       els.overviewEmpty.hidden = false;
+      if (els.overviewIndicators) {
+        els.overviewIndicators.hidden = true;
+        els.overviewIndicators.innerHTML = "";
+      }
       return;
     }
 
@@ -1788,6 +2028,7 @@
       (portfolio.assets.length === 1 ? " asset" : " assets");
     els.portfolioTotal.textContent = money(total);
     renderPnlSummary();
+    renderScopeIndicators();
     renderAllocations(els.detailAllocations, portfolio.assets);
 
     els.assetsEmpty.hidden = portfolio.assets.length > 0;
@@ -1842,6 +2083,7 @@
           !(Number(asset.quantity) > 0)
             ? '<div class="closed-holding">Closed · quantity 0</div>'
             : "") +
+          formatAssetRowIndicators(asset) +
           "</td>" +
           "<td>" +
           escapeHtml((asset.platform || "").trim() || "—") +
@@ -1869,6 +2111,11 @@
           "</td>" +
           '<td class="num">' +
           formatPnl(asset) +
+          "</td>" +
+          '<td class="num" data-cost-weight="' +
+          escapeHtml(asset.id) +
+          '">' +
+          formatAssetCostWeight(asset) +
           "</td>" +
           '<td class="num">' +
           percent(marketValue(asset), total) +
@@ -1928,10 +2175,15 @@
     }
     var remaining = Number(asset.quantity) || 0;
     els.historyDialogTitle.textContent = "History · " + asset.name;
-    els.historyDialogMeta.textContent =
-      "Remaining quantity " +
-      formatQuantity(remaining) +
-      (remaining > 0 ? "" : " · closed holding, history kept");
+    if (!hasAssetOrders(asset)) {
+      els.historyDialogMeta.textContent = "No orders yet · remaining quantity 0";
+    } else {
+      els.historyDialogMeta.textContent =
+        "Remaining quantity " +
+        formatQuantity(remaining) +
+        (remaining > 0 ? "" : " · closed holding, history kept");
+    }
+    fillAssetIndicatorGrid(els.historyIndicators, asset);
     var orders = displayOrders(asset.orders);
     els.assetHistoryEmpty.hidden = orders.length > 0;
     els.assetHistoryBody.innerHTML = orders
