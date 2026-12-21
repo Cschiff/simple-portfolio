@@ -1,0 +1,30 @@
+# Secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Local portfolio backups and price history
+portfolios-*.json
+backend/data/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node / Playwright
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/

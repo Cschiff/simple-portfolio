@@ -13,22 +13,21 @@
         <h1>Portfolios</h1>
       </div>
       <div class="topbar-actions">
-        <label class="field-inline">
+        <p class="field-inline currency-base" title="USD is the money base; values are not FX-converted">
           <span>Currency</span>
-          <select id="currency-select" aria-label="Currency">
-            <option value="USD">USD</option>
-            <option value="EUR">EUR</option>
-            <option value="GBP">GBP</option>
-            <option value="BRL">BRL</option>
-            <option value="CAD">CAD</option>
-            <option value="JPY">JPY</option>
-          </select>
+          <span id="currency-label" aria-label="Currency">USD</span>
+        </p>
+        <button type="button" id="btn-refresh-prices" class="btn btn-secondary">Refresh prices</button>
+        <label class="field-inline schedule-toggle" title="While this page is open, refresh prices once per local day">
+          <input id="daily-refresh-enabled" type="checkbox" />
+          <span>Daily refresh</span>
         </label>
         <button type="button" id="btn-export" class="btn btn-secondary">Export</button>
         <button type="button" id="btn-import" class="btn btn-secondary">Import</button>
         <input id="import-file" type="file" accept="application/json,.json" hidden />
       </div>
     </header>
+    <p id="price-status" class="muted price-status"></p>
 
     <main>
       <section id="view-overview">
@@ -36,6 +35,8 @@
           <div>
             <p class="muted">Net worth</p>
             <p id="grand-total" class="hero-number">$0.00</p>
+            <p id="pnl-summary" class="muted"></p>
+            <p id="overview-indicators" class="muted indicator-line" hidden></p>
           </div>
           <button type="button" id="btn-add-portfolio" class="btn btn-primary">New portfolio</button>
         </div>
@@ -57,11 +58,16 @@
             <p id="detail-meta" class="muted"></p>
           </div>
           <div class="detail-actions">
-            <p id="portfolio-total" class="hero-number">$0.00</p>
+            <div class="detail-totals">
+              <p id="portfolio-total" class="hero-number">$0.00</p>
+              <p id="detail-pnl" class="muted"></p>
+              <p id="detail-indicators" class="muted indicator-line" hidden></p>
+            </div>
             <button type="button" id="btn-delete-portfolio" class="btn btn-danger">Delete portfolio</button>
           </div>
         </div>
         <div id="detail-allocations" class="allocation-grid"></div>
+        <div id="portfolio-indicators" class="indicator-grid" hidden></div>
         <div class="panel">
           <div class="panel-header">
             <h2>Assets</h2>
@@ -72,9 +78,13 @@
               <thead>
                 <tr>
                   <th>Name</th>
+                  <th>Platform</th>
                   <th>Type</th>
                   <th>Risk</th>
+                  <th class="num">Price</th>
                   <th class="num">Value</th>
+                  <th class="num">P/L<br /><span class="th-sub">Unrealized / realized</span></th>
+                  <th class="num">Cost weight<br /><span class="th-sub">Remaining cost</span></th>
                   <th class="num">Share</th>
                   <th class="actions-col"><span class="sr-only">Actions</span></th>
                 </tr>
@@ -84,6 +94,33 @@
           </div>
           <div id="assets-empty" class="empty-state compact" hidden>
             <p>This portfolio has no assets yet. Add one and set its value manually.</p>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Order history</h2>
+            <p class="muted">Buys and sells for every asset in this portfolio, including closed holdings.</p>
+          </div>
+          <div class="table-wrap">
+            <table class="asset-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Asset</th>
+                  <th>Side</th>
+                  <th class="num">Quantity</th>
+                  <th class="num">Price</th>
+                  <th class="num">Fees</th>
+                  <th>Account</th>
+                  <th>Notes</th>
+                  <th class="actions-col"><span class="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="portfolio-history-body"></tbody>
+            </table>
+          </div>
+          <div id="portfolio-history-empty" class="empty-state compact" hidden>
+            <p>No orders yet. Open History on an asset to add a buy or sell.</p>
           </div>
         </div>
       </section>
@@ -97,16 +134,68 @@
           <input id="asset-name" name="name" type="text" required maxlength="80" autocomplete="off" />
         </label>
         <label>
-          Type
-          <select id="asset-type" name="type" required></select>
+          Platform
+          <div class="field-split">
+            <select id="asset-platform" name="platform" required></select>
+            <button type="button" id="btn-add-platform" class="btn btn-secondary">Add</button>
+          </div>
         </label>
+        <div id="new-platform-row" hidden>
+          <label>
+            New platform
+            <div class="field-split">
+              <input id="new-platform-name" type="text" maxlength="80" autocomplete="off" />
+              <button type="button" id="btn-save-platform" class="btn btn-primary">Save</button>
+            </div>
+          </label>
+        </div>
+        <label>
+          Type
+          <div class="field-split">
+            <select id="asset-type" name="type" required></select>
+            <button type="button" id="btn-add-type" class="btn btn-secondary">Add</button>
+          </div>
+        </label>
+        <div id="new-type-row" hidden>
+          <label>
+            New type
+            <div class="field-split">
+              <input id="new-type-name" type="text" maxlength="80" autocomplete="off" />
+              <button type="button" id="btn-save-type" class="btn btn-primary">Save</button>
+            </div>
+          </label>
+        </div>
         <label>
           Risk
           <select id="asset-risk" name="risk" required></select>
         </label>
+        <label class="check-row">
+          <input id="asset-custom" name="custom" type="checkbox" />
+          <span>Custom asset — not listed on CoinGecko or Finnhub</span>
+        </label>
+        <div id="price-api-fields">
+          <label>
+            Price source
+            <select id="asset-provider" name="provider">
+              <option value="coingecko">CoinGecko (crypto)</option>
+              <option value="finnhub">Finnhub (stocks)</option>
+            </select>
+          </label>
+          <label>
+            Ticker / coin id
+            <input id="asset-ticker" name="ticker" type="text" maxlength="80" autocomplete="off" placeholder="AAPL or bitcoin" />
+            <span id="ticker-hint" class="field-hint">CoinGecko uses ids like bitcoin. Finnhub uses symbols like AAPL.</span>
+            <span id="ticker-status" class="field-hint" role="status"></span>
+          </label>
+        </div>
         <label>
           Value
           <input id="asset-value" name="value" type="number" min="0" step="0.01" required />
+          <span class="field-hint">Quantity and cost come from this asset’s orders. Change a buy or sell to update them.</span>
+        </label>
+        <label>
+          Price link
+          <input id="asset-price-url" name="priceUrl" type="url" maxlength="500" inputmode="url" autocomplete="off" placeholder="https://..." />
         </label>
         <div class="dialog-actions">
           <button type="button" id="btn-asset-cancel" class="btn btn-secondary">Cancel</button>
@@ -115,6 +204,86 @@
       </form>
     </dialog>
 
+    <dialog id="history-dialog" class="dialog-wide">
+      <div class="history-dialog">
+        <div class="panel-header">
+          <div>
+            <h2 id="history-dialog-title">Asset history</h2>
+            <p id="history-dialog-meta" class="muted"></p>
+          </div>
+          <button type="button" id="btn-history-add-order" class="btn btn-primary">Add order</button>
+        </div>
+        <div id="history-indicators" class="indicator-grid history-indicators" hidden></div>
+        <div class="table-wrap">
+          <table class="asset-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Side</th>
+                <th class="num">Quantity</th>
+                <th class="num">Price</th>
+                <th class="num">Fees</th>
+                <th>Account</th>
+                <th>Notes</th>
+                <th class="actions-col"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="asset-history-body"></tbody>
+          </table>
+        </div>
+        <div id="asset-history-empty" class="empty-state compact" hidden>
+          <p>No orders for this asset yet. Add a buy or sell to start its history.</p>
+        </div>
+        <div class="dialog-actions history-dialog-actions">
+          <button type="button" id="btn-history-close" class="btn btn-secondary">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="order-dialog">
+      <form id="order-form" method="dialog">
+        <h2 id="order-dialog-title">Add order</h2>
+        <p id="order-dialog-asset" class="muted"></p>
+        <label>
+          Side
+          <select id="order-side" name="side" required>
+            <option value="buy">Buy</option>
+            <option value="sell">Sell</option>
+          </select>
+        </label>
+        <label>
+          Quantity
+          <input id="order-quantity" name="quantity" type="number" min="0" step="any" required />
+        </label>
+        <label>
+          Price
+          <input id="order-price" name="price" type="number" min="0" step="any" required />
+        </label>
+        <label>
+          Date
+          <input id="order-date" name="date" type="date" required />
+        </label>
+        <label>
+          Fees
+          <input id="order-fees" name="fees" type="number" min="0" step="any" value="0" />
+        </label>
+        <label>
+          Account
+          <input id="order-account" name="account" type="text" maxlength="80" autocomplete="off" list="order-account-suggestions" />
+          <datalist id="order-account-suggestions"></datalist>
+        </label>
+        <label>
+          Notes
+          <textarea id="order-notes" name="notes" maxlength="500" rows="3"></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="btn-order-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="orders.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
