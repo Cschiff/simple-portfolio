@@ -252,6 +252,61 @@ async function refreshPrices(page) {
   await expect(page.locator("#price-status")).toContainText(/Prices updated|Add a price source/);
 }
 
+async function reloadApp(page) {
+  await page.reload();
+  await page.clock.setFixedTime(FROZEN_CLOCK);
+  await expect(page.getByRole("heading", { name: "Portfolios", exact: true })).toBeVisible();
+  await expect(page.locator("#price-status")).toContainText("Backend online");
+}
+
+function allocationCard(page, root, title) {
+  return page.locator(root + " .allocation-card").filter({ hasText: title });
+}
+
+async function writeTempJson(filePath, data) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, typeof data === "string" ? data : JSON.stringify(data, null, 2));
+}
+
+async function importJsonFile(page, filePath) {
+  await page.locator("#import-file").setInputFiles(filePath);
+}
+
+async function exportState(page) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.locator("#btn-export").click()
+  ]);
+  const exportPath = path.join(base.info().outputDir, download.suggestedFilename());
+  await download.saveAs(exportPath);
+  return {
+    filename: download.suggestedFilename(),
+    path: exportPath,
+    body: JSON.parse(fs.readFileSync(exportPath, "utf8"))
+  };
+}
+
+async function openPortfolio(page, name) {
+  await page.locator(".card").filter({ hasText: name }).click();
+  await expect(page.locator("#view-detail")).toBeVisible();
+}
+
+async function seedStorage(page, data) {
+  await page.evaluate(
+    function (payload) {
+      localStorage.setItem(payload.key, payload.raw);
+    },
+    {
+      key: STORAGE_KEY,
+      raw: typeof data === "string" ? data : JSON.stringify(data)
+    }
+  );
+}
+
 async function indicatorValue(page, root, id) {
   return page.locator(root + ' [data-indicator="' + id + '"] .indicator-value');
 }
@@ -281,5 +336,12 @@ module.exports = {
   addOrder,
   addFifoOrders,
   refreshPrices,
-  indicatorValue
+  indicatorValue,
+  reloadApp,
+  allocationCard,
+  writeTempJson,
+  importJsonFile,
+  exportState,
+  openPortfolio,
+  seedStorage
 };
