@@ -3,6 +3,10 @@
   "private": true,
   "description": "Local portfolio organizer",
   "scripts": {
-    "test:unit": "node --test tests/unit"
+    "test:unit": "node --test tests/unit",
+    "test:ui": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
   }
 }

@@ -21,3 +21,10 @@ env/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Node / Playwright
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
