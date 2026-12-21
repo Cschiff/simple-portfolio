@@ -77,7 +77,9 @@
       ? ""
       : "http://127.0.0.1:8000";
 
+  var loadedValidStorage = false;
   var state = loadState();
+  if (loadedValidStorage) saveState();
   var selectedPortfolioId = null;
   var editingAssetId = null;
   var inlineEdit = null;
@@ -104,7 +106,8 @@
       // F28: optional daily schedule (off by default); last run is local YYYY-MM-DD
       dailyRefreshEnabled: false,
       lastDailyRefreshDate: null,
-      portfolios: []
+      portfolios: [],
+      orderResults: emptyOrderResults()
     };
   }
 
@@ -168,7 +171,7 @@
         id: portfolio.id,
         name: portfolio.name,
         assets: portfolio.assets.map(function (asset) {
-          return {
+          var nextAsset = {
             id: asset.id,
             name: asset.name,
             platform: typeof asset.platform === "string" ? asset.platform : "",
@@ -180,14 +183,26 @@
             provider: typeof asset.provider === "string" ? asset.provider : "",
             ticker: typeof asset.ticker === "string" ? asset.ticker : "",
             quantity: optionalNumber(asset.quantity),
-            entryPrice: optionalNumber(asset.entryPrice),
             lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null,
             // F27: saved while backend was unreachable; re-checked on recovery
-            tickerUnvalidated: !asset.custom && !!asset.tickerUnvalidated
+            tickerUnvalidated: !asset.custom && !!asset.tickerUnvalidated,
+            orders: []
           };
+          // F38: skip migration when orders is already an array (including empty).
+          if (Array.isArray(asset.orders)) {
+            nextAsset.orders = asset.orders
+              .map(function (order) {
+                return normalizeOrder(order, nextAsset);
+              })
+              .filter(Boolean);
+          } else {
+            nextAsset.orders = migrateAssetOrders(asset, nextAsset);
+          }
+          return nextAsset;
         })
       };
     });
+    recomputeOrderResults(next);
     return next;
   }
 
@@ -197,6 +212,7 @@
       if (!raw) return defaultState();
       var parsed = JSON.parse(raw);
       if (!isValidState(parsed)) return defaultState();
+      loadedValidStorage = true;
       return normalizeState(parsed);
     } catch (err) {
       return defaultState();
@@ -204,13 +220,390 @@
   }
 
   function saveState() {
+    var oversell = findOversell(state);
+    if (oversell) {
+      alert(
+        'Cannot save: a sell on "' +
+          oversell +
+          '" is larger than the shares bought before that date.'
+      );
+      return false;
+    }
+    recomputeOrderResults(state);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
   }
 
   function optionalNumber(value) {
     if (value === "" || value == null) return null;
     var number = Number(value);
     return isFinite(number) ? number : null;
+  }
+
+  function emptyRollup() {
+    return {
+      remainingCostBasis: 0,
+      realizedPnl: 0,
+      unrealizedPnl: 0,
+      netInvestment: 0,
+      winRate: null,
+      closedSellCount: 0,
+      winningClosedSellCount: 0,
+      ahpClosedDays: null,
+      ahpOpenDays: null
+    };
+  }
+
+  function emptyOrderResults() {
+    return {
+      computedAt: new Date().toISOString(),
+      asOfDate: localDateString(),
+      byAssetId: {},
+      byPortfolioId: {},
+      overview: emptyRollup()
+    };
+  }
+
+  function isOrderDate(value) {
+    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  }
+
+  function utcMsFromDateString(value) {
+    var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || "");
+    if (!match) return NaN;
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+
+  /** Local calendar day difference; same-day holds floor at 1 (F38). */
+  function holdingPeriodDays(startDate, endDate) {
+    var start = utcMsFromDateString(startDate);
+    var end = utcMsFromDateString(endDate);
+    if (!isFinite(start) || !isFinite(end)) return 1;
+    var days = Math.round((end - start) / 86400000);
+    return days < 1 ? 1 : days;
+  }
+
+  function compareOrders(a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    var sideA = a.side === "sell" ? 1 : 0;
+    var sideB = b.side === "sell" ? 1 : 0;
+    if (sideA !== sideB) return sideA - sideB;
+    var createdA = typeof a.createdAt === "number" ? a.createdAt : 0;
+    var createdB = typeof b.createdAt === "number" ? b.createdAt : 0;
+    if (createdA !== createdB) return createdA - createdB;
+    var idA = String(a.id || "");
+    var idB = String(b.id || "");
+    if (idA < idB) return -1;
+    if (idA > idB) return 1;
+    return 0;
+  }
+
+  function normalizeOrder(order, asset) {
+    if (!order || typeof order !== "object") return null;
+    var side = order.side === "buy" || order.side === "sell" ? order.side : null;
+    if (!side) return null;
+    var quantity = Number(order.quantity);
+    var price = Number(order.price);
+    var fees = order.fees == null || order.fees === "" ? 0 : Number(order.fees);
+    if (!isFinite(quantity) || quantity <= 0) return null;
+    if (!isFinite(price) || price < 0) return null;
+    if (!isFinite(fees) || fees < 0) fees = 0;
+    if (!isOrderDate(order.date)) return null;
+    return {
+      id: typeof order.id === "string" && order.id ? order.id : uid(),
+      side: side,
+      quantity: quantity,
+      price: price,
+      date: order.date,
+      fees: fees,
+      account:
+        typeof order.account === "string"
+          ? order.account
+          : asset && asset.platform
+            ? asset.platform
+            : "",
+      notes: typeof order.notes === "string" ? order.notes : "",
+      createdAt:
+        typeof order.createdAt === "number" && isFinite(order.createdAt)
+          ? order.createdAt
+          : 0
+    };
+  }
+
+  function makeOpeningBuy(asset, quantity, price) {
+    return {
+      id: uid(),
+      side: "buy",
+      quantity: quantity,
+      price: price,
+      date: localDateString(),
+      fees: 0,
+      account: (asset && asset.platform) || "",
+      notes: "Migrated from previous holding",
+      createdAt: Date.now()
+    };
+  }
+
+  function isMigratableManualAsset(asset) {
+    if (!asset) return false;
+    if (asset.custom) return true;
+    if (asset.type === "Cash") return true;
+    // Rows with no price source still behave as custom in this app.
+    return !asset.provider && !asset.ticker;
+  }
+
+  /** Opening buys from pre-F38 quantity / entryPrice / value-only rows. */
+  function migrateAssetOrders(source, normalized) {
+    var asset = normalized || source;
+    var quantity = optionalNumber(source.quantity);
+    var entryPrice = optionalNumber(source.entryPrice);
+    var value = Number(source.value) || 0;
+    var quotePrice =
+      source.lastQuote && typeof source.lastQuote.price === "number"
+        ? source.lastQuote.price
+        : null;
+
+    if (quantity != null && quantity > 0) {
+      var price;
+      if (entryPrice != null) price = entryPrice;
+      else if (value > 0) price = value / quantity;
+      else if (quotePrice != null) price = quotePrice;
+      else price = 0;
+      return [makeOpeningBuy(asset, quantity, price)];
+    }
+
+    if (value > 0 && isMigratableManualAsset(source)) {
+      return [makeOpeningBuy(asset, 1, value)];
+    }
+
+    return [];
+  }
+
+  function lotUnitCost(lot) {
+    if (!lot.originalQty) return 0;
+    return (lot.originalQty * lot.price + lot.fee) / lot.originalQty;
+  }
+
+  function assetSpotForPnl(asset, remainingQty) {
+    if (!(remainingQty > 0)) {
+      return { spot: null, remainingMarket: 0 };
+    }
+    if (isCustomAsset(asset)) {
+      var value = Number(asset.value) || 0;
+      return { spot: value / remainingQty, remainingMarket: value };
+    }
+    if (asset.lastQuote && typeof asset.lastQuote.price === "number") {
+      return {
+        spot: asset.lastQuote.price,
+        remainingMarket: remainingQty * asset.lastQuote.price
+      };
+    }
+    return { spot: null, remainingMarket: null };
+  }
+
+  /**
+   * FIFO walk for one asset. Oldest lots sell first.
+   * Buy fees stay in the lot cost pool; sell fees come off proceeds.
+   */
+  function computeAssetOrders(asset, asOfDate) {
+    var orders = (asset.orders || []).slice().sort(compareOrders);
+    var lots = [];
+    var realizedPnl = 0;
+    var realizedCostSold = 0;
+    var netInvestment = 0;
+    var closedSellCount = 0;
+    var winningClosedSellCount = 0;
+    var closedWeight = 0;
+    var closedWeightedDays = 0;
+    var oversell = false;
+    var asOf = isOrderDate(asOfDate) ? asOfDate : localDateString();
+
+    orders.forEach(function (order) {
+      if (oversell) return;
+      if (order.side === "buy") {
+        lots.push({
+          remainingQty: order.quantity,
+          originalQty: order.quantity,
+          price: order.price,
+          fee: order.fees || 0,
+          date: order.date
+        });
+        netInvestment += order.quantity * order.price + (order.fees || 0);
+        return;
+      }
+
+      var remainingSell = order.quantity;
+      var costSold = 0;
+      while (remainingSell > 0 && lots.length) {
+        var lot = lots[0];
+        var take = Math.min(lot.remainingQty, remainingSell);
+        var unitCost = lotUnitCost(lot);
+        costSold += unitCost * take;
+        var weight = take * lot.price;
+        closedWeight += weight;
+        closedWeightedDays += weight * holdingPeriodDays(lot.date, order.date);
+        lot.remainingQty -= take;
+        remainingSell -= take;
+        if (lot.remainingQty <= 1e-12) lots.shift();
+      }
+      if (remainingSell > 1e-12) {
+        oversell = true;
+        return;
+      }
+      var proceeds = order.quantity * order.price - (order.fees || 0);
+      var sellRealized = proceeds - costSold;
+      realizedPnl += sellRealized;
+      realizedCostSold += costSold;
+      netInvestment -= proceeds;
+      closedSellCount += 1;
+      if (sellRealized > 0) winningClosedSellCount += 1;
+    });
+
+    var remainingQty = 0;
+    var remainingCostBasis = 0;
+    var remainingBuyValue = 0;
+    var openWeightedDays = 0;
+    lots.forEach(function (lot) {
+      remainingQty += lot.remainingQty;
+      remainingCostBasis += lotUnitCost(lot) * lot.remainingQty;
+      remainingBuyValue += lot.remainingQty * lot.price;
+      openWeightedDays +=
+        lot.remainingQty * lot.price * holdingPeriodDays(lot.date, asOf);
+    });
+
+    var hasOrders = orders.length > 0;
+    var pnlSpot = hasOrders
+      ? assetSpotForPnl(asset, remainingQty)
+      : { spot: null, remainingMarket: null };
+    var unrealizedPnl = null;
+    if (hasOrders && remainingQty <= 0) {
+      unrealizedPnl = 0;
+    } else if (pnlSpot.remainingMarket != null) {
+      unrealizedPnl = pnlSpot.remainingMarket - remainingCostBasis;
+    }
+
+    return {
+      oversell: oversell,
+      quantity: remainingQty,
+      averageBuyPrice: remainingQty > 0 ? remainingCostBasis / remainingQty : null,
+      remainingCostBasis: remainingCostBasis,
+      remainingBuyValue: remainingBuyValue,
+      realizedPnl: realizedPnl,
+      realizedCostSold: realizedCostSold,
+      unrealizedPnl: unrealizedPnl,
+      netInvestment: netInvestment,
+      winRate: closedSellCount ? winningClosedSellCount / closedSellCount : null,
+      closedSellCount: closedSellCount,
+      winningClosedSellCount: winningClosedSellCount,
+      ahpClosedDays: closedWeight ? closedWeightedDays / closedWeight : null,
+      ahpOpenDays: remainingBuyValue ? openWeightedDays / remainingBuyValue : null,
+      closedBuyValue: closedWeight,
+      openBuyValue: remainingBuyValue,
+      closedWeightedDays: closedWeightedDays,
+      openWeightedDays: openWeightedDays
+    };
+  }
+
+  function findOversell(doc) {
+    var found = null;
+    ((doc && doc.portfolios) || []).forEach(function (portfolio) {
+      (portfolio.assets || []).forEach(function (asset) {
+        if (found) return;
+        var computed = computeAssetOrders(asset, localDateString());
+        if (computed.oversell) found = asset.name || asset.id || "asset";
+      });
+    });
+    return found;
+  }
+
+  function addRollup(target, computed) {
+    target.remainingCostBasis += computed.remainingCostBasis;
+    target.realizedPnl += computed.realizedPnl;
+    if (computed.unrealizedPnl != null) {
+      target.unrealizedPnl += computed.unrealizedPnl;
+    }
+    target.netInvestment += computed.netInvestment;
+    target.closedSellCount += computed.closedSellCount;
+    target.winningClosedSellCount += computed.winningClosedSellCount;
+    target._closedBuyValue = (target._closedBuyValue || 0) + computed.closedBuyValue;
+    target._closedWeightedDays =
+      (target._closedWeightedDays || 0) + computed.closedWeightedDays;
+    target._openBuyValue = (target._openBuyValue || 0) + computed.openBuyValue;
+    target._openWeightedDays = (target._openWeightedDays || 0) + computed.openWeightedDays;
+  }
+
+  function finishRollup(target) {
+    target.winRate = target.closedSellCount
+      ? target.winningClosedSellCount / target.closedSellCount
+      : null;
+    target.ahpClosedDays = target._closedBuyValue
+      ? target._closedWeightedDays / target._closedBuyValue
+      : null;
+    target.ahpOpenDays = target._openBuyValue
+      ? target._openWeightedDays / target._openBuyValue
+      : null;
+    delete target._closedBuyValue;
+    delete target._closedWeightedDays;
+    delete target._openBuyValue;
+    delete target._openWeightedDays;
+    return target;
+  }
+
+  function recomputeOrderResults(doc, asOfDate) {
+    var next = doc || state;
+    var asOf = isOrderDate(asOfDate) ? asOfDate : localDateString();
+    var results = emptyOrderResults();
+    results.asOfDate = asOf;
+    results.computedAt = new Date().toISOString();
+    var overview = emptyRollup();
+
+    (next.portfolios || []).forEach(function (portfolio) {
+      var rollup = emptyRollup();
+      var portfolioCost = 0;
+      var computedById = {};
+      (portfolio.assets || []).forEach(function (asset) {
+        if (!Array.isArray(asset.orders)) asset.orders = [];
+        var computed = computeAssetOrders(asset, asOf);
+        computedById[asset.id] = computed;
+        asset.quantity = computed.quantity;
+        if (Object.prototype.hasOwnProperty.call(asset, "entryPrice")) {
+          delete asset.entryPrice;
+        }
+        portfolioCost += computed.remainingCostBasis;
+        addRollup(rollup, computed);
+        addRollup(overview, computed);
+      });
+      (portfolio.assets || []).forEach(function (asset) {
+        var computed = computedById[asset.id];
+        results.byAssetId[asset.id] = {
+          portfolioId: portfolio.id,
+          quantity: computed.quantity,
+          averageBuyPrice: computed.averageBuyPrice,
+          remainingCostBasis: computed.remainingCostBasis,
+          remainingBuyValue: computed.remainingBuyValue,
+          realizedPnl: computed.realizedPnl,
+          unrealizedPnl: computed.unrealizedPnl,
+          netInvestment: computed.netInvestment,
+          winRate: computed.winRate,
+          closedSellCount: computed.closedSellCount,
+          winningClosedSellCount: computed.winningClosedSellCount,
+          ahpClosedDays: computed.ahpClosedDays,
+          ahpOpenDays: computed.ahpOpenDays,
+          costWeight:
+            portfolioCost > 0 ? computed.remainingCostBasis / portfolioCost : null
+        };
+      });
+      results.byPortfolioId[portfolio.id] = finishRollup(rollup);
+    });
+
+    results.overview = finishRollup(overview);
+    next.orderResults = results;
+    return results;
+  }
+
+  function assetOrderResult(asset) {
+    if (!asset || !state.orderResults || !state.orderResults.byAssetId) return null;
+    return state.orderResults.byAssetId[asset.id] || null;
   }
 
   function marketValue(asset) {
@@ -231,6 +624,10 @@
   }
 
   function costBasis(asset) {
+    var result = assetOrderResult(asset);
+    if (result && result.quantity && result.remainingCostBasis != null) {
+      return result.remainingCostBasis;
+    }
     if (asset.quantity && asset.entryPrice) {
       return asset.quantity * asset.entryPrice;
     }
@@ -1413,8 +1810,15 @@
       ? asset.provider
       : defaultProvider(els.assetType.value);
     els.assetTicker.value = asset ? asset.ticker || "" : "";
-    els.assetQuantity.value = asset && asset.quantity != null ? asset.quantity : "";
-    els.assetEntryPrice.value = asset && asset.entryPrice != null ? asset.entryPrice : "";
+    var orderResult = asset ? assetOrderResult(asset) : null;
+    els.assetQuantity.value =
+      asset && asset.quantity != null ? asset.quantity : "";
+    els.assetEntryPrice.value =
+      orderResult && orderResult.averageBuyPrice != null
+        ? orderResult.averageBuyPrice
+        : "";
+    els.assetQuantity.disabled = true;
+    els.assetEntryPrice.disabled = true;
     setTickerStatus("");
     syncPriceFields();
     if (asset && asset.tickerUnvalidated && !isCustomAsset(asset)) {
@@ -1451,9 +1855,8 @@
         existing.custom = payload.custom;
         existing.provider = payload.provider;
         existing.ticker = payload.ticker;
-        existing.quantity = payload.quantity;
-        existing.entryPrice = payload.entryPrice;
         existing.tickerUnvalidated = tickerUnvalidated;
+        if (!Array.isArray(existing.orders)) existing.orders = [];
         if (tickerChanged) existing.lastQuote = null;
         if (existing.quantity && existing.lastQuote && existing.lastQuote.price) {
           existing.value = existing.quantity * existing.lastQuote.price;
@@ -1471,8 +1874,8 @@
         custom: payload.custom,
         provider: payload.provider,
         ticker: payload.ticker,
-        quantity: payload.quantity,
-        entryPrice: payload.entryPrice,
+        quantity: 0,
+        orders: [],
         lastQuote: null,
         tickerUnvalidated: tickerUnvalidated
       });
@@ -1511,8 +1914,6 @@
       custom: custom,
       provider: custom ? "" : els.assetProvider.value,
       ticker: custom ? "" : els.assetTicker.value.trim(),
-      quantity: optionalNumber(els.assetQuantity.value),
-      entryPrice: optionalNumber(els.assetEntryPrice.value),
       tickerUnvalidated: false
     };
     if (!payload.name || !payload.platform) return;
@@ -1609,7 +2010,17 @@
           return;
         }
         if (!confirm("Replace all current portfolios with this backup?")) return;
-        state = normalizeState(parsed);
+        var next = normalizeState(parsed);
+        var oversell = findOversell(next);
+        if (oversell) {
+          alert(
+            'Cannot import: a sell on "' +
+              oversell +
+              '" is larger than the shares bought before that date.'
+          );
+          return;
+        }
+        state = next;
         selectedPortfolioId = null;
         saveState();
         render();
