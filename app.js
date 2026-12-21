@@ -45,6 +45,25 @@
     detailAllocations: document.getElementById("detail-allocations"),
     assetTableBody: document.getElementById("asset-table-body"),
     assetsEmpty: document.getElementById("assets-empty"),
+    portfolioHistoryBody: document.getElementById("portfolio-history-body"),
+    portfolioHistoryEmpty: document.getElementById("portfolio-history-empty"),
+    historyDialog: document.getElementById("history-dialog"),
+    historyDialogTitle: document.getElementById("history-dialog-title"),
+    historyDialogMeta: document.getElementById("history-dialog-meta"),
+    assetHistoryBody: document.getElementById("asset-history-body"),
+    assetHistoryEmpty: document.getElementById("asset-history-empty"),
+    orderDialog: document.getElementById("order-dialog"),
+    orderForm: document.getElementById("order-form"),
+    orderDialogTitle: document.getElementById("order-dialog-title"),
+    orderDialogAsset: document.getElementById("order-dialog-asset"),
+    orderSide: document.getElementById("order-side"),
+    orderQuantity: document.getElementById("order-quantity"),
+    orderPrice: document.getElementById("order-price"),
+    orderDate: document.getElementById("order-date"),
+    orderFees: document.getElementById("order-fees"),
+    orderAccount: document.getElementById("order-account"),
+    orderAccountSuggestions: document.getElementById("order-account-suggestions"),
+    orderNotes: document.getElementById("order-notes"),
     assetDialog: document.getElementById("asset-dialog"),
     assetForm: document.getElementById("asset-form"),
     assetDialogTitle: document.getElementById("asset-dialog-title"),
@@ -82,6 +101,9 @@
   if (loadedValidStorage) saveState();
   var selectedPortfolioId = null;
   var editingAssetId = null;
+  var historyAssetId = null;
+  var orderAssetId = null;
+  var editingOrderId = null;
   var inlineEdit = null;
   /** null = unknown, true/false after last health check (F27 recovery). */
   var backendOnline = null;
@@ -231,6 +253,26 @@
     }
     recomputeOrderResults(state);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
+  }
+
+  /** Apply an orders change, block oversell, and restore the previous timeline on failure. */
+  function commitAssetOrders(asset, nextOrders) {
+    if (!asset) return false;
+    var previous = Array.isArray(asset.orders) ? asset.orders.slice() : [];
+    asset.orders = nextOrders;
+    var computed = computeAssetOrders(asset, localDateString());
+    if (computed.oversell) {
+      asset.orders = previous;
+      recomputeOrderResults(state);
+      oversellAlert(asset.name);
+      return false;
+    }
+    if (!saveState()) {
+      asset.orders = previous;
+      recomputeOrderResults(state);
+      return false;
+    }
     return true;
   }
 
@@ -604,6 +646,131 @@
   function assetOrderResult(asset) {
     if (!asset || !state.orderResults || !state.orderResults.byAssetId) return null;
     return state.orderResults.byAssetId[asset.id] || null;
+  }
+
+  function findAssetInPortfolio(portfolio, assetId) {
+    if (!portfolio || !assetId) return null;
+    return (
+      portfolio.assets.find(function (item) {
+        return item.id === assetId;
+      }) || null
+    );
+  }
+
+  function oversellAlert(assetName) {
+    alert(
+      'Cannot save: a sell on "' +
+        (assetName || "asset") +
+        '" is larger than the shares bought before that date.'
+    );
+  }
+
+  function formatQuantity(value) {
+    var number = Number(value);
+    if (!isFinite(number)) return "—";
+    return String(number);
+  }
+
+  function displayOrders(orders) {
+    return (orders || []).slice().sort(function (a, b) {
+      return compareOrders(b, a);
+    });
+  }
+
+  function portfolioOrderRows(portfolio) {
+    var rows = [];
+    (portfolio.assets || []).forEach(function (asset) {
+      (asset.orders || []).forEach(function (order) {
+        rows.push({ asset: asset, order: order });
+      });
+    });
+    rows.sort(function (a, b) {
+      var byOrder = compareOrders(b.order, a.order);
+      if (byOrder) return byOrder;
+      var nameA = String(a.asset.name || "");
+      var nameB = String(b.asset.name || "");
+      if (nameA < nameB) return -1;
+      if (nameA > nameB) return 1;
+      return 0;
+    });
+    return rows;
+  }
+
+  function accountSuggestions() {
+    var list = [];
+    var seen = {};
+    allPlatforms().forEach(function (name) {
+      addUniqueLabel(list, seen, name);
+    });
+    allAssets().forEach(function (asset) {
+      addUniqueLabel(list, seen, asset.platform);
+      (asset.orders || []).forEach(function (order) {
+        addUniqueLabel(list, seen, order.account);
+      });
+    });
+    return list;
+  }
+
+  function fillAccountSuggestions() {
+    if (!els.orderAccountSuggestions) return;
+    els.orderAccountSuggestions.innerHTML = accountSuggestions()
+      .map(function (name) {
+        return '<option value="' + escapeHtml(name) + '"></option>';
+      })
+      .join("");
+  }
+
+  function orderRowActions(assetId, orderId) {
+    return (
+      '<button type="button" class="btn btn-link" data-edit-order="' +
+      escapeHtml(orderId) +
+      '" data-order-asset="' +
+      escapeHtml(assetId) +
+      '">Edit</button>' +
+      '<button type="button" class="btn btn-link" data-delete-order="' +
+      escapeHtml(orderId) +
+      '" data-order-asset="' +
+      escapeHtml(assetId) +
+      '">Delete</button>'
+    );
+  }
+
+  function sideBadge(side) {
+    var label = side === "sell" ? "Sell" : "Buy";
+    return (
+      '<span class="' +
+      (side === "sell" ? "side-sell" : "side-buy") +
+      '">' +
+      label +
+      "</span>"
+    );
+  }
+
+  function renderOrderCells(order, includeAssetName, assetName) {
+    return (
+      "<td>" +
+      escapeHtml(order.date) +
+      "</td>" +
+      (includeAssetName ? "<td>" + escapeHtml(assetName || "—") + "</td>" : "") +
+      "<td>" +
+      sideBadge(order.side) +
+      "</td>" +
+      '<td class="num">' +
+      escapeHtml(formatQuantity(order.quantity)) +
+      "</td>" +
+      '<td class="num">' +
+      money(order.price) +
+      "</td>" +
+      '<td class="num">' +
+      money(order.fees || 0) +
+      "</td>" +
+      "<td>" +
+      escapeHtml((order.account || "").trim() || "—") +
+      "</td>" +
+      "<td>" +
+      escapeHtml((order.notes || "").trim() || "—") +
+      "</td>"
+    );
   }
 
   function marketValue(asset) {
@@ -1497,6 +1664,9 @@
       renderDetail();
     } else {
       selectedPortfolioId = null;
+      historyAssetId = null;
+      if (els.historyDialog && els.historyDialog.open) els.historyDialog.close();
+      if (els.orderDialog && els.orderDialog.open) els.orderDialog.close();
       renderOverview();
     }
   }
@@ -1621,6 +1791,11 @@
           (asset.tickerUnvalidated
             ? '<div class="ticker-warning-note">Ticker not validated (saved offline)</div>'
             : "") +
+          (Array.isArray(asset.orders) &&
+          asset.orders.length &&
+          !(Number(asset.quantity) > 0)
+            ? '<div class="closed-holding">Closed · quantity 0</div>'
+            : "") +
           "</td>" +
           "<td>" +
           escapeHtml((asset.platform || "").trim() || "—") +
@@ -1655,6 +1830,9 @@
           percent(marketValue(asset), total) +
           "</td>" +
           '<td class="actions-col">' +
+          '<button type="button" class="btn btn-link" data-history-asset="' +
+          escapeHtml(asset.id) +
+          '">History</button>' +
           '<button type="button" class="btn btn-link" data-edit-asset="' +
           escapeHtml(asset.id) +
           '">Edit</button>' +
@@ -1673,6 +1851,222 @@
         input.select();
       }
     }
+
+    renderPortfolioHistory(portfolio);
+    if (historyAssetId) renderAssetHistory();
+  }
+
+  function renderPortfolioHistory(portfolio) {
+    if (!els.portfolioHistoryBody) return;
+    var rows = portfolioOrderRows(portfolio);
+    els.portfolioHistoryEmpty.hidden = rows.length > 0;
+    els.portfolioHistoryBody.innerHTML = rows
+      .map(function (row) {
+        return (
+          "<tr>" +
+          renderOrderCells(row.order, true, row.asset.name) +
+          '<td class="actions-col">' +
+          orderRowActions(row.asset.id, row.order.id) +
+          "</td></tr>"
+        );
+      })
+      .join("");
+  }
+
+  function renderAssetHistory() {
+    if (!els.historyDialog) return;
+    var portfolio = findPortfolio(selectedPortfolioId);
+    var asset = findAssetInPortfolio(portfolio, historyAssetId);
+    if (!asset) {
+      historyAssetId = null;
+      if (els.historyDialog.open) els.historyDialog.close();
+      return;
+    }
+    var remaining = Number(asset.quantity) || 0;
+    els.historyDialogTitle.textContent = "History · " + asset.name;
+    els.historyDialogMeta.textContent =
+      "Remaining quantity " +
+      formatQuantity(remaining) +
+      (remaining > 0 ? "" : " · closed holding, history kept");
+    var orders = displayOrders(asset.orders);
+    els.assetHistoryEmpty.hidden = orders.length > 0;
+    els.assetHistoryBody.innerHTML = orders
+      .map(function (order) {
+        return (
+          "<tr>" +
+          renderOrderCells(order, false) +
+          '<td class="actions-col">' +
+          orderRowActions(asset.id, order.id) +
+          "</td></tr>"
+        );
+      })
+      .join("");
+  }
+
+  function openAssetHistory(assetId) {
+    var portfolio = findPortfolio(selectedPortfolioId);
+    var asset = findAssetInPortfolio(portfolio, assetId);
+    if (!asset) return;
+    historyAssetId = asset.id;
+    renderAssetHistory();
+    if (!els.historyDialog.open) els.historyDialog.showModal();
+  }
+
+  function closeAssetHistory() {
+    historyAssetId = null;
+    if (els.historyDialog.open) els.historyDialog.close();
+  }
+
+  function openOrderDialog(assetId, orderId) {
+    var portfolio = findPortfolio(selectedPortfolioId);
+    var asset = findAssetInPortfolio(portfolio, assetId);
+    if (!asset) return;
+    if (!Array.isArray(asset.orders)) asset.orders = [];
+    var order = orderId
+      ? asset.orders.find(function (item) {
+          return item.id === orderId;
+        })
+      : null;
+    orderAssetId = asset.id;
+    editingOrderId = order ? order.id : null;
+    fillAccountSuggestions();
+    els.orderDialogTitle.textContent = order ? "Edit order" : "Add order";
+    els.orderDialogAsset.textContent = asset.name;
+    els.orderSide.value = order ? order.side : "buy";
+    els.orderQuantity.value = order ? order.quantity : "";
+    els.orderPrice.value = order ? order.price : "";
+    els.orderDate.value = order ? order.date : localDateString();
+    els.orderFees.value = order ? order.fees || 0 : 0;
+    els.orderAccount.value = order
+      ? order.account || ""
+      : asset.platform || "";
+    els.orderNotes.value = order ? order.notes || "" : "";
+    els.orderDialog.showModal();
+    els.orderQuantity.focus();
+  }
+
+  function readOrderForm(asset) {
+    var side = els.orderSide.value === "sell" ? "sell" : els.orderSide.value === "buy" ? "buy" : "";
+    var quantity = Number(els.orderQuantity.value);
+    var price = Number(els.orderPrice.value);
+    var fees =
+      els.orderFees.value === "" || els.orderFees.value == null
+        ? 0
+        : Number(els.orderFees.value);
+    var date = els.orderDate.value;
+    var account = els.orderAccount.value.trim() || (asset && asset.platform) || "";
+    var notes = els.orderNotes.value.trim();
+    if (!side) {
+      alert("Choose Buy or Sell.");
+      return null;
+    }
+    if (!isFinite(quantity) || quantity <= 0) {
+      alert("Quantity must be greater than 0.");
+      els.orderQuantity.focus();
+      return null;
+    }
+    if (!isFinite(price) || price < 0) {
+      alert("Price must be 0 or greater.");
+      els.orderPrice.focus();
+      return null;
+    }
+    if (!isFinite(fees) || fees < 0) {
+      alert("Fees must be 0 or greater.");
+      els.orderFees.focus();
+      return null;
+    }
+    if (!isOrderDate(date)) {
+      alert("Enter a valid date.");
+      els.orderDate.focus();
+      return null;
+    }
+    return {
+      side: side,
+      quantity: quantity,
+      price: price,
+      date: date,
+      fees: fees,
+      account: account,
+      notes: notes
+    };
+  }
+
+  function saveOrder(event) {
+    event.preventDefault();
+    var portfolio = findPortfolio(selectedPortfolioId);
+    var asset = findAssetInPortfolio(portfolio, orderAssetId);
+    if (!asset) return;
+    var payload = readOrderForm(asset);
+    if (!payload) return;
+    if (!Array.isArray(asset.orders)) asset.orders = [];
+    var nextOrders;
+    if (editingOrderId) {
+      var found = false;
+      nextOrders = asset.orders.map(function (order) {
+        if (order.id !== editingOrderId) return order;
+        found = true;
+        return {
+          id: order.id,
+          side: payload.side,
+          quantity: payload.quantity,
+          price: payload.price,
+          date: payload.date,
+          fees: payload.fees,
+          account: payload.account,
+          notes: payload.notes,
+          createdAt: order.createdAt
+        };
+      });
+      if (!found) return;
+    } else {
+      nextOrders = asset.orders.concat([
+        {
+          id: uid(),
+          side: payload.side,
+          quantity: payload.quantity,
+          price: payload.price,
+          date: payload.date,
+          fees: payload.fees,
+          account: payload.account,
+          notes: payload.notes,
+          createdAt: Date.now()
+        }
+      ]);
+    }
+    if (!commitAssetOrders(asset, nextOrders)) return;
+    editingOrderId = null;
+    orderAssetId = null;
+    els.orderDialog.close();
+    render();
+  }
+
+  function deleteOrder(assetId, orderId) {
+    var portfolio = findPortfolio(selectedPortfolioId);
+    var asset = findAssetInPortfolio(portfolio, assetId);
+    if (!asset || !Array.isArray(asset.orders)) return;
+    var order = asset.orders.find(function (item) {
+      return item.id === orderId;
+    });
+    if (!order) return;
+    var sideLabel = order.side === "sell" ? "sell" : "buy";
+    if (
+      !confirm(
+        "Delete this " +
+          sideLabel +
+          " of " +
+          formatQuantity(order.quantity) +
+          " on " +
+          order.date +
+          "?"
+      )
+    ) {
+      return;
+    }
+    var nextOrders = asset.orders.filter(function (item) {
+      return item.id !== orderId;
+    });
+    if (!commitAssetOrders(asset, nextOrders)) return;
+    render();
   }
 
   function fillAssetSelects() {
@@ -2046,6 +2440,19 @@
   document.getElementById("btn-add-asset").addEventListener("click", function () {
     openAssetDialog(null);
   });
+  document.getElementById("btn-history-add-order").addEventListener("click", function () {
+    if (historyAssetId) openOrderDialog(historyAssetId, null);
+  });
+  document.getElementById("btn-history-close").addEventListener("click", closeAssetHistory);
+  document.getElementById("btn-order-cancel").addEventListener("click", function () {
+    editingOrderId = null;
+    orderAssetId = null;
+    els.orderDialog.close();
+  });
+  els.historyDialog.addEventListener("close", function () {
+    historyAssetId = null;
+  });
+  els.orderForm.addEventListener("submit", saveOrder);
   document.getElementById("btn-asset-cancel").addEventListener("click", function () {
     hideNewPlatformRow();
     hideNewTypeRow();
@@ -2136,8 +2543,29 @@
     render();
   });
 
+  function handleOrderActionClick(event) {
+    var editOrder = event.target.closest("[data-edit-order]");
+    var deleteOrderBtn = event.target.closest("[data-delete-order]");
+    if (editOrder) {
+      openOrderDialog(
+        editOrder.getAttribute("data-order-asset"),
+        editOrder.getAttribute("data-edit-order")
+      );
+      return true;
+    }
+    if (deleteOrderBtn) {
+      deleteOrder(
+        deleteOrderBtn.getAttribute("data-order-asset"),
+        deleteOrderBtn.getAttribute("data-delete-order")
+      );
+      return true;
+    }
+    return false;
+  }
+
   els.assetTableBody.addEventListener("click", function (event) {
     var editValue = event.target.closest("[data-edit-value]");
+    var historyBtn = event.target.closest("[data-history-asset]");
     var editAsset = event.target.closest("[data-edit-asset]");
     var deleteBtn = event.target.closest("[data-delete-asset]");
     if (editValue) {
@@ -2156,6 +2584,10 @@
       render();
       return;
     }
+    if (historyBtn) {
+      openAssetHistory(historyBtn.getAttribute("data-history-asset"));
+      return;
+    }
     if (editAsset) {
       openAssetDialog(editAsset.getAttribute("data-edit-asset"));
       return;
@@ -2164,6 +2596,9 @@
       deleteAsset(deleteBtn.getAttribute("data-delete-asset"));
     }
   });
+
+  els.portfolioHistoryBody.addEventListener("click", handleOrderActionClick);
+  els.assetHistoryBody.addEventListener("click", handleOrderActionClick);
 
   els.assetTableBody.addEventListener("keydown", function (event) {
     if (event.target.matches("[data-inline-value]") && event.key === "Enter") {

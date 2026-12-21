@@ -92,6 +92,33 @@
             <p>This portfolio has no assets yet. Add one and set its value manually.</p>
           </div>
         </div>
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Order history</h2>
+            <p class="muted">Buys and sells for every asset in this portfolio, including closed holdings.</p>
+          </div>
+          <div class="table-wrap">
+            <table class="asset-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Asset</th>
+                  <th>Side</th>
+                  <th class="num">Quantity</th>
+                  <th class="num">Price</th>
+                  <th class="num">Fees</th>
+                  <th>Account</th>
+                  <th>Notes</th>
+                  <th class="actions-col"><span class="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody id="portfolio-history-body"></tbody>
+            </table>
+          </div>
+          <div id="portfolio-history-empty" class="empty-state compact" hidden>
+            <p>No orders yet. Open History on an asset to add a buy or sell.</p>
+          </div>
+        </div>
       </section>
     </main>
 
@@ -175,6 +202,84 @@
         </label>
         <div class="dialog-actions">
           <button type="button" id="btn-asset-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="history-dialog" class="dialog-wide">
+      <div class="history-dialog">
+        <div class="panel-header">
+          <div>
+            <h2 id="history-dialog-title">Asset history</h2>
+            <p id="history-dialog-meta" class="muted"></p>
+          </div>
+          <button type="button" id="btn-history-add-order" class="btn btn-primary">Add order</button>
+        </div>
+        <div class="table-wrap">
+          <table class="asset-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Side</th>
+                <th class="num">Quantity</th>
+                <th class="num">Price</th>
+                <th class="num">Fees</th>
+                <th>Account</th>
+                <th>Notes</th>
+                <th class="actions-col"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="asset-history-body"></tbody>
+          </table>
+        </div>
+        <div id="asset-history-empty" class="empty-state compact" hidden>
+          <p>No orders for this asset yet. Add a buy or sell to start its history.</p>
+        </div>
+        <div class="dialog-actions history-dialog-actions">
+          <button type="button" id="btn-history-close" class="btn btn-secondary">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="order-dialog">
+      <form id="order-form" method="dialog">
+        <h2 id="order-dialog-title">Add order</h2>
+        <p id="order-dialog-asset" class="muted"></p>
+        <label>
+          Side
+          <select id="order-side" name="side" required>
+            <option value="buy">Buy</option>
+            <option value="sell">Sell</option>
+          </select>
+        </label>
+        <label>
+          Quantity
+          <input id="order-quantity" name="quantity" type="number" min="0" step="any" required />
+        </label>
+        <label>
+          Price
+          <input id="order-price" name="price" type="number" min="0" step="any" required />
+        </label>
+        <label>
+          Date
+          <input id="order-date" name="date" type="date" required />
+        </label>
+        <label>
+          Fees
+          <input id="order-fees" name="fees" type="number" min="0" step="any" value="0" />
+        </label>
+        <label>
+          Account
+          <input id="order-account" name="account" type="text" maxlength="80" autocomplete="off" list="order-account-suggestions" />
+          <datalist id="order-account-suggestions"></datalist>
+        </label>
+        <label>
+          Notes
+          <textarea id="order-notes" name="notes" maxlength="500" rows="3"></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="btn-order-cancel" class="btn btn-secondary">Cancel</button>
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>
