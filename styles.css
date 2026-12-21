@@ -45,7 +45,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 
@@ -136,12 +137,18 @@ h1 {
 .asset-table input,
 .asset-table select,
 dialog input,
-dialog select {
+dialog select,
+dialog textarea {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface);
   color: var(--text);
   padding: 8px 10px;
+}
+
+dialog input:disabled {
+  background: var(--bg);
+  color: var(--muted);
 }
 
 .price-status {
@@ -319,6 +326,11 @@ main {
 }
 
 .btn-link:hover {
+  color: var(--primary);
+}
+
+.btn-link[data-delete-asset]:hover,
+.btn-link[data-delete-order]:hover {
   color: var(--danger);
 }
 
@@ -427,6 +439,10 @@ main {
 
 .panel {
   padding: 8px 0 0;
+}
+
+#view-detail .panel + .panel {
+  margin-top: 18px;
 }
 
 .panel-header {
@@ -557,25 +573,77 @@ dialog {
   box-shadow: var(--shadow);
 }
 
+dialog.dialog-wide {
+  width: min(860px, 94vw);
+}
+
 dialog::backdrop {
   background: rgba(28, 33, 32, 0.35);
 }
 
-#asset-form {
+#asset-form,
+#order-form {
   display: grid;
   gap: 12px;
   padding: 20px;
 }
 
-#asset-form h2 {
+#asset-form h2,
+#order-form h2,
+.history-dialog h2 {
   font-size: 1.15rem;
 }
 
-#asset-form label {
+#asset-form label,
+#order-form label {
   display: grid;
   gap: 6px;
   font-size: 0.9rem;
   color: var(--muted);
+}
+
+.history-dialog {
+  padding: 8px 0 16px;
+}
+
+.history-dialog .panel-header {
+  align-items: flex-start;
+}
+
+.history-dialog-actions {
+  padding: 0 20px;
+}
+
+.side-buy,
+.side-sell {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.side-buy {
+  color: var(--low);
+  background: var(--low-bg);
+}
+
+.side-sell {
+  color: var(--high);
+  background: var(--high-bg);
+}
+
+.closed-holding {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  margin-top: 4px;
+}
+
+#asset-history-body td:first-child,
+#portfolio-history-body td:first-child {
+  white-space: nowrap;
 }
 
 .field-split {
