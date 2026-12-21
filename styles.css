@@ -283,6 +283,36 @@ main {
   font-weight: 600;
 }
 
+.th-sub {
+  display: block;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.pnl-split {
+  display: grid;
+  gap: 2px;
+  justify-items: end;
+  font-size: 0.86rem;
+}
+
+.pnl-split .pnl-line {
+  white-space: nowrap;
+}
+
+#pnl-summary,
+#detail-pnl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  justify-content: flex-end;
+}
+
+#pnl-summary {
+  justify-content: flex-start;
+}
+
 .btn {
   border: 1px solid transparent;
   border-radius: 10px;

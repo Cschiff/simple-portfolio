@@ -15,6 +15,6 @@ python backend/server.py
 
 3. Open http://127.0.0.1:8000/
 
-On each asset, set **Price source** (CoinGecko or Finnhub), a **ticker / coin id** (`bitcoin`, `AAPL`), and optionally **quantity** and **entry price**. **Refresh prices** stores today’s quote in SQLite (`backend/data/prices.db`) and updates market value when quantity is set.
+On each asset, set **Price source** (CoinGecko or Finnhub) and a **ticker / coin id** (`bitcoin`, `AAPL`). Record buys and sells in History: remaining quantity and cost come from those orders, not from a quantity or entry-price field. **Refresh prices** stores today’s quote in SQLite (`backend/data/prices.db`) and updates market value from remaining quantity × quote.
 
 CoinGecko ids are the API slug (bitcoin, ethereum). Finnhub uses exchange symbols (AAPL, MSFT, PETR4.SA).

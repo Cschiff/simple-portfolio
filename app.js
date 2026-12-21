@@ -79,8 +79,6 @@
     priceApiFields: document.getElementById("price-api-fields"),
     tickerStatus: document.getElementById("ticker-status"),
     assetSubmit: document.querySelector("#asset-form button[type='submit']"),
-    assetQuantity: document.getElementById("asset-quantity"),
-    assetEntryPrice: document.getElementById("asset-entry-price"),
     pnlSummary: document.getElementById("pnl-summary"),
     detailPnl: document.getElementById("detail-pnl"),
     priceStatus: document.getElementById("price-status"),
@@ -611,6 +609,7 @@
         if (Object.prototype.hasOwnProperty.call(asset, "entryPrice")) {
           delete asset.entryPrice;
         }
+        syncDerivedAssetValue(asset, computed);
         portfolioCost += computed.remainingCostBasis;
         addRollup(rollup, computed);
         addRollup(overview, computed);
@@ -773,32 +772,60 @@
     );
   }
 
+  function hasAssetOrders(asset) {
+    return !!(asset && Array.isArray(asset.orders) && asset.orders.length);
+  }
+
+  function remainingQuantity(asset) {
+    return Number(asset && asset.quantity) || 0;
+  }
+
+  /** Orders exist and remaining quantity is 0: keep the row, market value is 0. */
+  function isClosedHolding(asset) {
+    return hasAssetOrders(asset) && !(remainingQuantity(asset) > 0);
+  }
+
+  /**
+   * Keep stored value aligned with derived quantity for listed rows.
+   * Closed holdings store 0 so a later path cannot revive the old held value.
+   * Custom open holdings keep the manual F22 value.
+   */
+  function syncDerivedAssetValue(asset, computed) {
+    if (!asset) return;
+    var qty = computed && computed.quantity != null ? computed.quantity : remainingQuantity(asset);
+    if (hasAssetOrders(asset) && !(qty > 0)) {
+      asset.value = 0;
+      return;
+    }
+    if (
+      !isCustomAsset(asset) &&
+      qty > 0 &&
+      asset.lastQuote &&
+      typeof asset.lastQuote.price === "number"
+    ) {
+      asset.value = qty * asset.lastQuote.price;
+    }
+  }
+
   function marketValue(asset) {
-    if (asset.quantity && asset.lastQuote && typeof asset.lastQuote.price === "number") {
-      return asset.quantity * asset.lastQuote.price;
+    if (!asset) return 0;
+    if (isClosedHolding(asset)) return 0;
+    if (isCustomAsset(asset)) return Number(asset.value) || 0;
+    var qty = remainingQuantity(asset);
+    if (qty > 0 && asset.lastQuote && typeof asset.lastQuote.price === "number") {
+      return qty * asset.lastQuote.price;
     }
     return Number(asset.value) || 0;
   }
 
-  /** Live-priced rows use quantity × lastQuote; inline value edit is disabled (F4). */
+  /** Live-priced rows use remaining qty × lastQuote; inline value edit is disabled (F4). */
   function isLivePriced(asset) {
     if (!asset || asset.custom) return false;
     return Boolean(
-      asset.quantity &&
+      remainingQuantity(asset) > 0 &&
         asset.lastQuote &&
         typeof asset.lastQuote.price === "number"
     );
-  }
-
-  function costBasis(asset) {
-    var result = assetOrderResult(asset);
-    if (result && result.quantity && result.remainingCostBasis != null) {
-      return result.remainingCostBasis;
-    }
-    if (asset.quantity && asset.entryPrice) {
-      return asset.quantity * asset.entryPrice;
-    }
-    return null;
   }
 
   function pnlClass(value) {
@@ -806,55 +833,69 @@
     return value > 0 ? "pnl-up" : "pnl-down";
   }
 
-  function assetPnl(asset) {
-    var cost = costBasis(asset);
-    if (cost == null) return null;
-    return marketValue(asset) - cost;
+  function formatSignedMoney(value) {
+    if (value == null || !isFinite(value)) return "—";
+    var sign = value > 0 ? "+" : value < 0 ? "−" : "";
+    return sign + money(Math.abs(value));
   }
 
   function formatPnl(asset) {
-    var pnl = assetPnl(asset);
-    if (pnl == null) return "—";
-    var sign = pnl > 0 ? "+" : pnl < 0 ? "−" : "";
-    var cost = costBasis(asset);
-    var pct = cost
-      ? " (" + sign + Math.abs((pnl / cost) * 100).toFixed(1) + "%)"
-      : "";
-    return sign + money(Math.abs(pnl)) + pct;
+    if (!hasAssetOrders(asset)) return "—";
+    var result = assetOrderResult(asset);
+    if (!result) return "—";
+    return (
+      '<div class="pnl-split">' +
+      '<div class="pnl-line ' +
+      pnlClass(result.unrealizedPnl) +
+      '">U ' +
+      formatSignedMoney(result.unrealizedPnl) +
+      "</div>" +
+      '<div class="pnl-line ' +
+      pnlClass(result.realizedPnl) +
+      '">R ' +
+      formatSignedMoney(result.realizedPnl) +
+      "</div></div>"
+    );
   }
 
-  function fillPnl(el, assets) {
+  function fillPnl(el, rollup, assets) {
     if (!el) return;
-    var cost = 0;
-    var trackedMarket = 0;
-    var hasCost = false;
-    (assets || []).forEach(function (asset) {
-      var basis = costBasis(asset);
-      if (basis == null) return;
-      hasCost = true;
-      cost += basis;
-      trackedMarket += marketValue(asset);
-    });
-    if (!hasCost) {
+    var hasOrders = (assets || []).some(hasAssetOrders);
+    if (!hasOrders) {
       el.textContent = "";
       el.className = "muted";
       return;
     }
-    var pnl = trackedMarket - cost;
-    var sign = pnl > 0 ? "+" : pnl < 0 ? "−" : "";
-    el.className = "muted " + pnlClass(pnl);
-    el.textContent =
-      "P/L " +
-      sign +
-      money(Math.abs(pnl)) +
-      " vs cost " +
-      money(cost);
+    var unrealized = rollup ? rollup.unrealizedPnl : null;
+    var realized = rollup && rollup.realizedPnl != null ? rollup.realizedPnl : 0;
+    el.className = "muted";
+    el.innerHTML =
+      '<span class="' +
+      pnlClass(unrealized) +
+      '">Unrealized ' +
+      formatSignedMoney(unrealized) +
+      "</span>" +
+      '<span class="' +
+      pnlClass(realized) +
+      '">Realized ' +
+      formatSignedMoney(realized) +
+      "</span>";
   }
 
   function renderPnlSummary() {
-    fillPnl(els.pnlSummary, allAssets());
+    fillPnl(
+      els.pnlSummary,
+      state.orderResults && state.orderResults.overview,
+      allAssets()
+    );
     var portfolio = selectedPortfolioId && findPortfolio(selectedPortfolioId);
-    fillPnl(els.detailPnl, portfolio ? portfolio.assets : []);
+    fillPnl(
+      els.detailPnl,
+      portfolio && state.orderResults && state.orderResults.byPortfolioId
+        ? state.orderResults.byPortfolioId[portfolio.id]
+        : null,
+      portfolio ? portfolio.assets : []
+    );
   }
 
   function defaultProvider(type) {
@@ -1238,9 +1279,7 @@
         cached: !!quote.cached,
         error: quote.error || null
       };
-      if (asset.quantity) {
-        asset.value = asset.quantity * quote.price;
-      }
+      syncDerivedAssetValue(asset);
       return;
     }
     if (quote.error) {
@@ -1305,6 +1344,7 @@
     var attempt = 1;
 
     function finish() {
+      recomputeOrderResults(state);
       saveState();
       render();
       setPriceStatus(
@@ -1544,7 +1584,7 @@
       if (key === "platform") {
         group = (group || "").trim() || "Unspecified";
       }
-      map[group] = (map[group] || 0) + (Number(asset.value) || 0);
+      map[group] = (map[group] || 0) + marketValue(asset);
     });
     return order
       .filter(function (label) {
@@ -1758,8 +1798,14 @@
           inlineEdit.portfolioId === portfolio.id &&
           inlineEdit.assetId === asset.id;
         var livePriced = isLivePriced(asset);
+        var closedHolding = isClosedHolding(asset);
         var valueCell;
-        if (livePriced) {
+        if (closedHolding) {
+          valueCell =
+            '<span class="value-static" title="Closed holding — remaining quantity is 0">' +
+            money(marketValue(asset)) +
+            "</span>";
+        } else if (livePriced) {
           valueCell =
             '<span class="value-static" title="Live-priced — switch to Custom to edit value">' +
             money(marketValue(asset)) +
@@ -1776,7 +1822,7 @@
             '<button type="button" class="value-btn" data-edit-value="' +
             escapeHtml(asset.id) +
             '">' +
-            money(asset.value) +
+            money(marketValue(asset)) +
             "</button>";
         }
         return (
@@ -1821,9 +1867,7 @@
           '<td class="num">' +
           valueCell +
           "</td>" +
-          '<td class="num ' +
-          pnlClass(assetPnl(asset)) +
-          '">' +
+          '<td class="num">' +
           formatPnl(asset) +
           "</td>" +
           '<td class="num">' +
@@ -2204,15 +2248,9 @@
       ? asset.provider
       : defaultProvider(els.assetType.value);
     els.assetTicker.value = asset ? asset.ticker || "" : "";
-    var orderResult = asset ? assetOrderResult(asset) : null;
-    els.assetQuantity.value =
-      asset && asset.quantity != null ? asset.quantity : "";
-    els.assetEntryPrice.value =
-      orderResult && orderResult.averageBuyPrice != null
-        ? orderResult.averageBuyPrice
-        : "";
-    els.assetQuantity.disabled = true;
-    els.assetEntryPrice.disabled = true;
+    if (asset && isClosedHolding(asset)) {
+      els.assetValue.value = 0;
+    }
     setTickerStatus("");
     syncPriceFields();
     if (asset && asset.tickerUnvalidated && !isCustomAsset(asset)) {
@@ -2252,9 +2290,7 @@
         existing.tickerUnvalidated = tickerUnvalidated;
         if (!Array.isArray(existing.orders)) existing.orders = [];
         if (tickerChanged) existing.lastQuote = null;
-        if (existing.quantity && existing.lastQuote && existing.lastQuote.price) {
-          existing.value = existing.quantity * existing.lastQuote.price;
-        }
+        syncDerivedAssetValue(existing);
       }
     } else {
       portfolio.assets.push({
@@ -2368,7 +2404,7 @@
       return item.id === inlineEdit.assetId;
     });
     inlineEdit = null;
-    if (!asset || isLivePriced(asset)) {
+    if (!asset || isLivePriced(asset) || isClosedHolding(asset)) {
       render();
       return;
     }
@@ -2576,7 +2612,7 @@
             return item.id === editAssetId;
           })
         : null;
-      if (!assetForEdit || isLivePriced(assetForEdit)) return;
+      if (!assetForEdit || isLivePriced(assetForEdit) || isClosedHolding(assetForEdit)) return;
       inlineEdit = {
         portfolioId: selectedPortfolioId,
         assetId: editAssetId
