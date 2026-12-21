@@ -19,21 +19,49 @@ function signedMoney(value) {
 }
 
 async function stubBackend(page, options) {
-  const quotesByTicker = Object.assign({}, options && options.quotesByTicker);
+  const opts = options || {};
+  const quotesByTicker = Object.assign({}, opts.quotesByTicker);
   const liveHits = [];
+  const quotePosts = [];
+  const lookupHits = [];
+  const metricsHits = [];
+  const stub = {
+    health: opts.health || { ok: true, finnhub: true, coingecko: true },
+    lookup: opts.lookup || { valid: true },
+    quotes: opts.quotes || { mode: "ok" }
+  };
 
   page.on("request", function (req) {
     const url = req.url();
     if (/api\.coingecko\.com|finnhub\.io/i.test(url)) {
       liveHits.push(url);
     }
+    if (url.indexOf("/api/metrics") !== -1) {
+      metricsHits.push(url);
+    }
+    if (url.indexOf("/api/lookup") !== -1) {
+      lookupHits.push(url);
+    }
+    if (url.indexOf("/api/quotes") !== -1 && req.method() === "POST") {
+      let body = {};
+      try {
+        body = req.postDataJSON() || {};
+      } catch (err) {
+        body = {};
+      }
+      quotePosts.push(body);
+    }
   });
 
   await page.route("**/api/health", async function (route) {
+    if (stub.health === "down") {
+      await route.abort("failed");
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ ok: true, finnhub: true, coingecko: true })
+      body: JSON.stringify(stub.health)
     });
   });
 
@@ -43,14 +71,30 @@ async function stubBackend(page, options) {
     const rawTicker = url.searchParams.get("ticker") || "";
     const ticker =
       provider === "finnhub" ? rawTicker.toUpperCase() : rawTicker.toLowerCase();
+    if (stub.lookup === "down") {
+      await route.abort("failed");
+      return;
+    }
+    if (stub.lookup && stub.lookup.httpStatus && stub.lookup.httpStatus >= 400) {
+      await route.fulfill({
+        status: stub.lookup.httpStatus,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: stub.lookup.error || "Lookup failed."
+        })
+      });
+      return;
+    }
+    const valid = !(stub.lookup && stub.lookup.valid === false);
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        valid: true,
+        valid: valid,
         provider: provider,
         ticker: ticker,
-        name: ticker
+        name: ticker,
+        error: valid ? null : (stub.lookup && stub.lookup.error) || "Unknown ticker."
       })
     });
   });
@@ -62,9 +106,36 @@ async function stubBackend(page, options) {
     } catch (err) {
       body = {};
     }
+    const mode = (stub.quotes && stub.quotes.mode) || "ok";
     const quotes = (body.quotes || []).map(function (item) {
       const ticker = String(item.ticker || "");
       const key = ticker.toLowerCase();
+      if (mode === "timeout") {
+        return {
+          id: item.id,
+          provider: item.provider,
+          ticker: ticker,
+          price: null,
+          currency: "USD",
+          asOf: "2026-04-01",
+          cached: false,
+          error: (stub.quotes && stub.quotes.error) || "Provider request timed out",
+          timeout: true
+        };
+      }
+      if (mode === "error") {
+        return {
+          id: item.id,
+          provider: item.provider,
+          ticker: ticker,
+          price: null,
+          currency: "USD",
+          asOf: "2026-04-01",
+          cached: false,
+          error: (stub.quotes && stub.quotes.error) || "No price for " + ticker,
+          timeout: false
+        };
+      }
       const price =
         quotesByTicker[ticker] != null
           ? quotesByTicker[ticker]
@@ -92,9 +163,21 @@ async function stubBackend(page, options) {
 
   return {
     liveHits: liveHits,
+    quotePosts: quotePosts,
+    lookupHits: lookupHits,
+    metricsHits: metricsHits,
     setQuotePrice: function (ticker, price) {
       quotesByTicker[ticker] = price;
       quotesByTicker[String(ticker).toLowerCase()] = price;
+    },
+    setHealth: function (health) {
+      stub.health = health;
+    },
+    setLookup: function (lookup) {
+      stub.lookup = lookup;
+    },
+    setQuotes: function (quotes) {
+      stub.quotes = quotes || { mode: "ok" };
     }
   };
 }
@@ -123,8 +206,9 @@ function attachDialogs(page) {
 }
 
 async function preparePage(page, options) {
+  const opts = options || {};
   await page.clock.setFixedTime(FROZEN_CLOCK);
-  const stubs = await stubBackend(page, options);
+  const stubs = await stubBackend(page, opts);
   const dialogs = attachDialogs(page);
   await page.goto("/");
   await page.evaluate(function (key) {
@@ -133,11 +217,21 @@ async function preparePage(page, options) {
   await page.reload();
   await page.clock.setFixedTime(FROZEN_CLOCK);
   await expect(page.getByRole("heading", { name: "Portfolios", exact: true })).toBeVisible();
-  await expect(page.locator("#price-status")).toContainText("Backend online");
+  if (opts.health === "down") {
+    await expect(page.locator("#price-status")).toContainText("python backend/server.py");
+  } else {
+    await expect(page.locator("#price-status")).toContainText("Backend online");
+  }
   return {
     dialogs: dialogs,
     liveHits: stubs.liveHits,
-    setQuotePrice: stubs.setQuotePrice
+    quotePosts: stubs.quotePosts,
+    lookupHits: stubs.lookupHits,
+    metricsHits: stubs.metricsHits,
+    setQuotePrice: stubs.setQuotePrice,
+    setHealth: stubs.setHealth,
+    setLookup: stubs.setLookup,
+    setQuotes: stubs.setQuotes
   };
 }
 
@@ -316,6 +410,7 @@ const test = base.extend({
     const ctx = await preparePage(page);
     await use(ctx);
     expect(ctx.liveHits, "UI tests must not call live quote providers").toEqual([]);
+    expect(ctx.metricsHits, "UI must not call unused /api/metrics").toEqual([]);
   }
 });
 
