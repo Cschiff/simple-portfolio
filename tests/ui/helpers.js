@@ -27,6 +27,8 @@ async function stubBackend(page, options) {
   const quotePosts = [];
   const lookupHits = [];
   const metricsHits = [];
+  let lookupInFlight = 0;
+  let maxLookupConcurrent = 0;
   const stub = {
     health: opts.health || { ok: true, finnhub: true, coingecko: true },
     lookup: opts.lookup || { valid: true },
@@ -73,32 +75,66 @@ async function stubBackend(page, options) {
     const rawTicker = url.searchParams.get("ticker") || "";
     const ticker =
       provider === "finnhub" ? rawTicker.toUpperCase() : rawTicker.toLowerCase();
-    if (stub.lookup === "down") {
-      await route.abort("failed");
-      return;
-    }
-    if (stub.lookup && stub.lookup.httpStatus && stub.lookup.httpStatus >= 400) {
-      await route.fulfill({
-        status: stub.lookup.httpStatus,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: stub.lookup.error || "Lookup failed."
-        })
-      });
-      return;
-    }
-    const valid = !(stub.lookup && stub.lookup.valid === false);
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
+    lookupInFlight += 1;
+    if (lookupInFlight > maxLookupConcurrent) maxLookupConcurrent = lookupInFlight;
+    try {
+      if (stub.lookup === "down") {
+        await route.abort("failed");
+        return;
+      }
+      if (stub.lookup === "hang") {
+        await new Promise(function (resolve) {
+          setTimeout(resolve, 90000);
+        });
+        try {
+          await route.abort("timedout");
+        } catch (err) {
+          // Client may already have aborted the lookup.
+        }
+        return;
+      }
+      const delayMs = Number((stub.lookup && stub.lookup.delayMs) || 0);
+      if (delayMs > 0) {
+        await new Promise(function (resolve) {
+          setTimeout(resolve, delayMs);
+        });
+      }
+      if (stub.lookup && stub.lookup.httpStatus && stub.lookup.httpStatus >= 400) {
+        await route.fulfill({
+          status: stub.lookup.httpStatus,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: stub.lookup.error || "Lookup failed.",
+            errorClass: stub.lookup.errorClass || "provider_error"
+          })
+        });
+        return;
+      }
+      const valid = !(stub.lookup && stub.lookup.valid === false);
+      const payload = {
         valid: valid,
         provider: provider,
         ticker: ticker,
         name: ticker,
         error: valid ? null : (stub.lookup && stub.lookup.error) || "Unknown ticker."
-      })
-    });
+      };
+      if (!valid && stub.lookup && stub.lookup.errorClass) {
+        payload.errorClass = stub.lookup.errorClass;
+      }
+      if (!valid && stub.lookup && stub.lookup.retryAfter) {
+        payload.retryAfter = stub.lookup.retryAfter;
+      }
+      if (!valid && stub.lookup && stub.lookup.suggestions) {
+        payload.suggestions = stub.lookup.suggestions;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(payload)
+      });
+    } finally {
+      lookupInFlight -= 1;
+    }
   });
 
   await page.route("**/api/quotes", async function (route) {
@@ -196,6 +232,9 @@ async function stubBackend(page, options) {
     quotePosts: quotePosts,
     lookupHits: lookupHits,
     metricsHits: metricsHits,
+    maxLookupConcurrent: function () {
+      return maxLookupConcurrent;
+    },
     setQuotePrice: function (ticker, price) {
       quotesByTicker[ticker] = price;
       quotesByTicker[String(ticker).toLowerCase()] = price;
@@ -263,6 +302,7 @@ async function preparePage(page, options) {
     quotePosts: stubs.quotePosts,
     lookupHits: stubs.lookupHits,
     metricsHits: stubs.metricsHits,
+    maxLookupConcurrent: stubs.maxLookupConcurrent,
     setQuotePrice: stubs.setQuotePrice,
     setHealth: stubs.setHealth,
     setLookup: stubs.setLookup,
