@@ -137,6 +137,9 @@ class BackendApiTests(unittest.TestCase):
             ("/", b"Finance Portfolios", "text/html"),
             ("/index.html", b"id=\"btn-refresh-prices\"", "text/html"),
             ("/app.js", b"refreshPrices", "javascript"),
+            ("/orders.js", b"PortfolioOrders", "javascript"),
+            ("/storage.js", b"PortfolioStorage", "javascript"),
+            ("/quotes.js", b"PortfolioQuotes", "javascript"),
             ("/styles.css", b".value-static", "text/css"),
         ):
             status, body, ctype = _raw_get(self.base + path)
