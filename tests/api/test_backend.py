@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import http.client
 import json
 import os
 import sqlite3
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -45,6 +47,22 @@ def _json_request(method: str, url: str, payload: dict | None = None):
 def _raw_get(url: str):
     with urllib.request.urlopen(url, timeout=5) as response:
         return response.status, response.read(), response.headers.get("Content-Type", "")
+
+
+def _json_error(method: str, url: str, payload: dict | None = None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    if payload is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = response.read()
+            parsed = json.loads(body.decode("utf-8"))
+            return response.status, parsed, response.headers
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        return exc.code, parsed, exc.headers
 
 
 class BackendApiTests(unittest.TestCase):
@@ -530,6 +548,89 @@ class BackendApiTests(unittest.TestCase):
                 os.environ.pop("FINNHUB_API_KEY", None)
             else:
                 os.environ["FINNHUB_API_KEY"] = old_key
+
+    def test_phase7_forced_handler_exception_returns_json_500(self):
+        with patch.object(server, "handle_lookup", side_effect=RuntimeError("forced lookup crash")):
+            status, payload, headers = _json_error(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=AAPL",
+            )
+        self.assertEqual(status, 500)
+        self.assertIn("json", headers.get("Content-Type", ""))
+        self.assertEqual(payload.get("error"), "forced lookup crash")
+
+        with patch.object(server, "handle_quotes", side_effect=RuntimeError("forced quotes crash")):
+            status, payload, headers = _json_error(
+                "POST",
+                self.base + "/api/quotes",
+                {"currency": "USD", "quotes": []},
+            )
+        self.assertEqual(status, 500)
+        self.assertIn("json", headers.get("Content-Type", ""))
+        self.assertEqual(payload.get("error"), "forced quotes crash")
+
+        status, health = _json_request("GET", self.base + "/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(health["ok"])
+
+    def test_phase7_oversized_post_rejected_without_hanging(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            conn.putrequest("POST", "/api/quotes")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(server.MAX_JSON_BODY_BYTES + 1))
+            conn.endheaders()
+            # Intentionally omit the body: the server must reject from Content-Length.
+            response = conn.getresponse()
+            body = response.read()
+        finally:
+            conn.close()
+        self.assertEqual(response.status, 413)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertIn("error", payload)
+        self.assertIn("too large", payload["error"].lower())
+
+        status, health = _json_request("GET", self.base + "/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(health["ok"])
+
+    def test_phase7_sqlite_closes_and_sets_busy_timeout(self):
+        conn = server.connect()
+        try:
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.assertEqual(int(timeout), server.SQLITE_BUSY_TIMEOUT_MS)
+        finally:
+            conn.close()
+
+        with server.db_connection() as held:
+            held.execute("SELECT 1")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            held.execute("SELECT 1")
+
+        status, payload = _json_request(
+            "GET",
+            self.base + "/api/history?provider=coingecko&ticker=bitcoin",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["ticker"], "bitcoin")
+
+    def test_phase7_cors_allows_served_origin(self):
+        self.assertEqual(server.ALLOWED_ORIGIN, "http://127.0.0.1:8000")
+        request = urllib.request.Request(self.base + "/api/health")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(
+                response.headers.get("Access-Control-Allow-Origin"),
+                "http://127.0.0.1:8000",
+            )
+            self.assertNotEqual(response.headers.get("Access-Control-Allow-Origin"), "*")
+
+        options = urllib.request.Request(self.base + "/api/quotes", method="OPTIONS")
+        with urllib.request.urlopen(options, timeout=5) as response:
+            self.assertEqual(response.status, 204)
+            self.assertEqual(
+                response.headers.get("Access-Control-Allow-Origin"),
+                "http://127.0.0.1:8000",
+            )
 
 
 if __name__ == "__main__":

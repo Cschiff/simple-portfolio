@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,10 +35,25 @@ FINNHUB_URL = "https://finnhub.io/api/v1/quote"
 FINNHUB_SEARCH_URL = "https://finnhub.io/api/v1/search"
 HOST = "127.0.0.1"
 PORT = 8000
+# UI is served from this process; do not advertise a wildcard CORS origin.
+ALLOWED_ORIGIN = "http://%s:%s" % (HOST, PORT)
 # Max concurrent Finnhub /quote calls per POST /api/quotes (Phase 1).
 FINNHUB_WORKERS = 3
 # Reuse SQLite fallback prices only when the stored UTC date is within this many days.
 MAX_CACHE_AGE_DAYS = 7
+# Cap JSON POST bodies (quotes/metrics). Portfolio files stay well under this.
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+# Wait this long for a locked SQLite database before failing the request.
+SQLITE_BUSY_TIMEOUT_MS = 3000
+
+
+class JsonBodyError(Exception):
+    """Client JSON body rejected before parse (size or Content-Length)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 def load_env(path: Path) -> None:
@@ -67,13 +83,25 @@ def utc_today() -> str:
 
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = %d" % SQLITE_BUSY_TIMEOUT_MS)
     return conn
 
 
+@contextmanager
+def db_connection():
+    """Open a SQLite connection and always close it (the sqlite3 context manager does not)."""
+    conn = connect()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
-    with connect() as conn:
+    with db_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS daily_prices (
@@ -90,7 +118,17 @@ def init_db() -> None:
 
 
 def json_body(handler: BaseHTTPRequestHandler) -> dict:
-    length = int(handler.headers.get("Content-Length", "0"))
+    raw_length = handler.headers.get("Content-Length", "0")
+    try:
+        length = int(raw_length)
+    except (TypeError, ValueError) as exc:
+        raise JsonBodyError(400, "Invalid Content-Length") from exc
+    if length < 0:
+        raise JsonBodyError(400, "Invalid Content-Length")
+    if length > MAX_JSON_BODY_BYTES:
+        # Reject from the header so a huge body cannot stall the handler thread.
+        handler.close_connection = True
+        raise JsonBodyError(413, "Request body too large")
     raw = handler.rfile.read(length) if length else b"{}"
     if not raw:
         return {}
@@ -102,7 +140,7 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> No
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
-    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     handler.send_header("Access-Control-Allow-Headers", "Content-Type")
     handler.end_headers()
@@ -129,7 +167,7 @@ def normalize_ticker(provider: str, ticker: str) -> str:
 
 
 def store_price(provider: str, ticker: str, price: float, currency: str) -> None:
-    with connect() as conn:
+    with db_connection() as conn:
         conn.execute(
             """
             INSERT INTO daily_prices (provider, ticker, date, price, currency)
@@ -161,7 +199,7 @@ def cache_reusable(as_of: str, max_age_days: int = MAX_CACHE_AGE_DAYS) -> bool:
 def latest_stored(
     provider: str, ticker: str, max_age_days: int | None = None
 ) -> dict | None:
-    with connect() as conn:
+    with db_connection() as conn:
         row = conn.execute(
             """
             SELECT price, currency, date
@@ -546,7 +584,7 @@ def handle_quotes(body: dict) -> dict:
 def handle_history(query: dict[str, list[str]]) -> dict:
     provider = (query.get("provider") or [""])[0].strip().lower()
     ticker = normalize_ticker(provider, (query.get("ticker") or [""])[0])
-    with connect() as conn:
+    with db_connection() as conn:
         rows = conn.execute(
             """
             SELECT date, price, currency
@@ -609,14 +647,28 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         print("[%s] %s" % (self.log_date_time_string(), format % args))
 
+    def _send_internal_error(self, exc: BaseException) -> None:
+        message = str(exc).strip() or "Internal server error"
+        try:
+            send_json(self, 500, {"error": message})
+        except Exception:
+            # Headers may already be on the wire; do not raise a second time.
+            pass
+
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
     def do_GET(self) -> None:
+        try:
+            self._do_GET()
+        except Exception as exc:  # noqa: BLE001 — keep the connection; return JSON 500
+            self._send_internal_error(exc)
+
+    def _do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
             send_json(
@@ -651,12 +703,18 @@ class Handler(BaseHTTPRequestHandler):
         send_json(self, 404, {"error": "Not found"})
 
     def do_POST(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
         try:
-            body = json_body(self)
-        except json.JSONDecodeError:
+            self._do_POST()
+        except JsonBodyError as exc:
+            send_json(self, exc.status, {"error": exc.message})
+        except (json.JSONDecodeError, UnicodeDecodeError):
             send_json(self, 400, {"error": "Invalid JSON"})
-            return
+        except Exception as exc:  # noqa: BLE001 — keep the connection; return JSON 500
+            self._send_internal_error(exc)
+
+    def _do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        body = json_body(self)
         if parsed.path == "/api/quotes":
             send_json(self, 200, handle_quotes(body))
             return
