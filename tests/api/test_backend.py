@@ -337,6 +337,128 @@ class BackendApiTests(unittest.TestCase):
         ]
         self.assertEqual(len(finnhub_quote_urls), 1)
 
+    def _lookup_http(self, url, headers=None):
+        self.provider_calls.append(url)
+        if self.provider_mode == "fail":
+            raise RuntimeError("provider unavailable")
+        if self.provider_mode == "429":
+            raise server.ProviderRateLimitError(
+                "HTTP 429: rate limited (Retry-After: 45)",
+                retry_after="45",
+            )
+        if self.provider_mode == "timeout":
+            raise server.ProviderTimeoutError("Provider request timed out")
+        parsed = urllib.parse.urlparse(url)
+        query = urllib.parse.parse_qs(parsed.query)
+        if "coingecko.com" in url and parsed.path.endswith("/simple/price"):
+            ids = (query.get("ids") or [""])[0].split(",")
+            payload = {}
+            for coin_id in ids:
+                if coin_id == "bitcoin":
+                    payload[coin_id] = {"usd": 42000.5}
+            return payload
+        if "coingecko.com" in url and parsed.path.endswith("/search"):
+            q = (query.get("query") or [""])[0].lower()
+            if q == "bitcoin":
+                return {
+                    "coins": [
+                        {"id": "bitcoin", "name": "Bitcoin", "symbol": "btc"}
+                    ]
+                }
+            return {
+                "coins": [
+                    {"id": "bitconnect", "name": "BitConnect", "symbol": "bcc"}
+                ]
+            }
+        if "finnhub.io" in url and parsed.path.endswith("/search"):
+            symbol = (query.get("q") or [""])[0].upper()
+            if symbol == "AAPL":
+                return {
+                    "result": [
+                        {"symbol": "AAPL", "description": "Apple Inc"}
+                    ]
+                }
+            return {
+                "result": [
+                    {"symbol": "AAP", "description": "Advance Auto Parts"}
+                ]
+            }
+        raise AssertionError("unhandled lookup URL: %s" % url)
+
+    def test_phase4_lookup_taxonomy(self):
+        with patch.object(server, "http_get_json", side_effect=self._lookup_http):
+            status, valid = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=AAPL",
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(valid["valid"])
+            self.assertEqual(valid["ticker"], "AAPL")
+            self.assertNotIn("errorClass", valid)
+
+            status, invalid = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=ZZZZ",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(invalid["valid"])
+            self.assertEqual(invalid["errorClass"], "invalid_symbol")
+            self.assertIn("No Finnhub symbol", invalid["error"])
+            self.assertTrue(invalid.get("suggestions"))
+
+            status, gecko_bad = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=coingecko&ticker=not-a-coin",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(gecko_bad["valid"])
+            self.assertEqual(gecko_bad["errorClass"], "invalid_symbol")
+
+            self.provider_mode = "fail"
+            status, provider_err = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=AAPL",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(provider_err["valid"])
+            self.assertEqual(provider_err["errorClass"], "provider_error")
+
+            self.provider_mode = "429"
+            status, limited = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=AAPL",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(limited["valid"])
+            self.assertEqual(limited["errorClass"], "rate_limited")
+            self.assertEqual(limited.get("retryAfter"), "45")
+
+            self.provider_mode = "timeout"
+            status, timed = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=coingecko&ticker=bitcoin",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(timed["valid"])
+            self.assertEqual(timed["errorClass"], "timeout")
+
+        old_key = os.environ.get("FINNHUB_API_KEY")
+        os.environ.pop("FINNHUB_API_KEY", None)
+        try:
+            status, missing = _json_request(
+                "GET",
+                self.base + "/api/lookup?provider=finnhub&ticker=AAPL",
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(missing["valid"])
+            self.assertEqual(missing["errorClass"], "config")
+            self.assertIn("FINNHUB_API_KEY", missing["error"])
+        finally:
+            if old_key is None:
+                os.environ.pop("FINNHUB_API_KEY", None)
+            else:
+                os.environ["FINNHUB_API_KEY"] = old_key
+
 
 if __name__ == "__main__":
     unittest.main()

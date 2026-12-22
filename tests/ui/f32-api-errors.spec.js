@@ -30,6 +30,7 @@ test.describe("F32 API errors", function () {
 
     app.setLookup({
       valid: false,
+      errorClass: "invalid_symbol",
       error: "No Finnhub symbol 'ZZZZ'."
     });
     await page.locator("#btn-add-asset").click();
@@ -41,5 +42,15 @@ test.describe("F32 API errors", function () {
     await page.locator("#asset-ticker").fill("ZZZZ");
     await page.locator("#asset-ticker").blur();
     await expect(page.locator("#ticker-status")).toHaveText("No Finnhub symbol 'ZZZZ'.");
+
+    app.setLookup({
+      valid: false,
+      errorClass: "provider_error",
+      error: "HTTP 503: provider unavailable"
+    });
+    await page.locator("#asset-ticker").fill("PROV");
+    await page.locator("#asset-ticker").blur();
+    await expect(page.locator("#ticker-status")).toContainText("could not run");
+    await expect(page.locator("#ticker-status")).not.toContainText(/unknown ticker/i);
   });
 });

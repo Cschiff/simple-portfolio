@@ -18,6 +18,13 @@
   var BACKEND_PROVIDER_TIMEOUT_MS = 20000;
   /** @deprecated Prefer quoteFetchTimeoutMs(uniqueFinnhubCount); kept as floor default. */
   var QUOTE_FETCH_TIMEOUT_MS = QUOTE_TIMEOUT_FLOOR_MS;
+  /**
+   * Client abort for /api/lookup. Backend may make two 20s provider calls
+   * (CoinGecko price + search), so budget is 2 * 20s + 5s.
+   */
+  var LOOKUP_TIMEOUT_MS = BACKEND_PROVIDER_TIMEOUT_MS * 2 + 5000;
+  /** Cap concurrent recovery lookups so health recovery does not stampede Finnhub. */
+  var REVALIDATE_LOOKUP_CONCURRENCY = 2;
   /** Total attempts for timeout failures only — hard errors try once (F25). */
   var QUOTE_MAX_ATTEMPTS = 3;
   /** Coarse same-day check while the page stays open (F28); not frequent polling. */
@@ -911,7 +918,9 @@
   /** Network/unreachable only — HTTP error responses mean the backend answered (F27). */
   function isBackendUnresponsiveError(err) {
     if (!err) return true;
-    if (err.name === "TypeError" || err.name === "AbortError") return true;
+    // Client lookup/quote abort is a timeout, not "backend down" (Phase 4).
+    if (err.code === "TIMEOUT") return false;
+    if (err.name === "TypeError") return true;
     var msg = String(err.message || "").toLowerCase();
     return (
       msg.indexOf("failed to fetch") !== -1 ||
@@ -919,6 +928,76 @@
       msg.indexOf("load failed") !== -1 ||
       msg.indexOf("network request failed") !== -1
     );
+  }
+
+  function isLookupTimeoutError(err) {
+    if (!err) return false;
+    if (err.code === "TIMEOUT") return true;
+    if (err.name === "AbortError") return true;
+    return isTimeoutError(err);
+  }
+
+  var LOOKUP_CHECK_INCOMPLETE = {
+    provider_error: true,
+    rate_limited: true,
+    timeout: true,
+    config: true
+  };
+
+  function lookupErrorClass(result) {
+    if (!result) return "";
+    var cls = String(result.errorClass || "").trim();
+    if (cls) return cls;
+    return "";
+  }
+
+  function isLookupCheckIncomplete(result) {
+    return !!LOOKUP_CHECK_INCOMPLETE[lookupErrorClass(result)];
+  }
+
+  function lookupFailureMessage(result) {
+    var cls = lookupErrorClass(result);
+    var apiError = formatApiError(result && result.error);
+    if (cls === "timeout") {
+      return "Ticker check timed out. The check could not run.";
+    }
+    if (cls === "rate_limited") {
+      var rateText = "Ticker check could not run: provider rate limited.";
+      if (result && result.retryAfter) {
+        rateText += " Retry-After: " + result.retryAfter + ".";
+      } else if (apiError) {
+        rateText += " " + apiError;
+      }
+      return rateText;
+    }
+    if (cls === "config") {
+      return (
+        "Ticker check could not run: " +
+        (apiError || "missing Finnhub API key in backend/.env.dev.")
+      );
+    }
+    if (cls === "provider_error") {
+      var providerText = apiError || "Provider failed.";
+      if (/unknown ticker/i.test(providerText)) providerText = "Provider failed.";
+      return "Ticker check could not run: " + providerText;
+    }
+    return apiError || "Unknown ticker.";
+  }
+
+  function mapWithConcurrency(items, limit, worker) {
+    var list = items || [];
+    var cap = Math.max(1, Number(limit) || 1);
+    var next = 0;
+    function runOne() {
+      if (next >= list.length) return Promise.resolve();
+      var index = next;
+      next += 1;
+      return Promise.resolve(worker(list[index], index)).then(runOne);
+    }
+    var starters = [];
+    var n = Math.min(cap, list.length);
+    for (var i = 0; i < n; i += 1) starters.push(runOne());
+    return Promise.all(starters);
   }
 
   function hasUnvalidatedTickers() {
@@ -962,30 +1041,45 @@
     }
 
     var invalidNames = [];
-    var stillUnreachable = false;
+    var incompleteNames = [];
     var clearedAny = false;
 
-    revalidateInFlight = Promise.all(
-      flagged.map(function (asset) {
+    revalidateInFlight = mapWithConcurrency(
+      flagged,
+      REVALIDATE_LOOKUP_CONCURRENCY,
+      function (asset) {
         return lookupTicker(asset.provider, asset.ticker)
           .then(function (result) {
             if (result && result.valid) {
               asset.tickerUnvalidated = false;
               clearedAny = true;
               if (result.ticker) asset.ticker = result.ticker;
-            } else {
-              // Validation completed (backend answered) — clear pending flag once
-              asset.tickerUnvalidated = false;
-              clearedAny = true;
-              invalidNames.push(asset.name || asset.ticker);
-              asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
-                error: (result && result.error) || "Unknown ticker."
-              });
+              return;
             }
+            if (isLookupCheckIncomplete(result)) {
+              // Backend answered, but the check could not run — keep the flag.
+              incompleteNames.push(asset.name || asset.ticker);
+              asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+                error: lookupFailureMessage(result)
+              });
+              return;
+            }
+            // Validation completed (backend answered) — clear pending flag once
+            asset.tickerUnvalidated = false;
+            clearedAny = true;
+            invalidNames.push(asset.name || asset.ticker);
+            asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+              error: lookupFailureMessage(result)
+            });
           })
           .catch(function (err) {
-            if (isBackendUnresponsiveError(err)) {
-              stillUnreachable = true;
+            if (isLookupTimeoutError(err) || isBackendUnresponsiveError(err)) {
+              if (isLookupTimeoutError(err)) {
+                incompleteNames.push(asset.name || asset.ticker);
+                asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+                  error: lookupFailureMessage({ errorClass: "timeout" })
+                });
+              }
               return;
             }
             asset.tickerUnvalidated = false;
@@ -995,14 +1089,10 @@
               error: formatApiError(err && err.message) || "Ticker lookup failed."
             });
           });
-      })
+      }
     )
       .then(function () {
-        if (stillUnreachable && !clearedAny) {
-          updateHealthWatch();
-          return;
-        }
-        if (clearedAny) {
+        if (clearedAny || incompleteNames.length) {
           saveState();
           render();
         }
@@ -1019,6 +1109,13 @@
             "Ticker validation failed for: " +
               list +
               ".\n\nEdit those assets and fix the ticker, or mark them as Custom."
+          );
+        } else if (incompleteNames.length) {
+          setPriceStatus(
+            "Ticker check could not run after backend recovery: " +
+              incompleteNames.join(", ") +
+              ".",
+            true
           );
         } else if (clearedAny) {
           setPriceStatus(
@@ -1173,7 +1270,11 @@
       provider: provider,
       ticker: ticker
     });
-    return fetchJson(API_BASE + "/api/lookup?" + params.toString());
+    return fetchJsonWithTimeout(
+      API_BASE + "/api/lookup?" + params.toString(),
+      {},
+      LOOKUP_TIMEOUT_MS
+    );
   }
 
   function validateTickerField() {
@@ -1204,13 +1305,20 @@
           setTickerStatus("Found " + label);
           return result;
         }
-        setTickerStatus(result.error || "Unknown ticker.", {
+        var incomplete = isLookupCheckIncomplete(result);
+        setTickerStatus(lookupFailureMessage(result), {
           error: true,
-          suggestions: result.suggestions
+          suggestions: incomplete ? [] : result.suggestions
         });
         return result;
       })
       .catch(function (err) {
+        if (isLookupTimeoutError(err)) {
+          setTickerStatus(lookupFailureMessage({ errorClass: "timeout" }), {
+            error: true
+          });
+          return { valid: false, errorClass: "timeout" };
+        }
         if (isBackendUnresponsiveError(err)) {
           setTickerStatus(
             "Backend unreachable. You can save with a warning; validation will retry when it is back.",
@@ -1218,11 +1326,14 @@
           );
           return { valid: false, backendUnresponsive: true };
         }
-        setTickerStatus(
-          formatApiError(err && err.message) || "Ticker lookup failed.",
-          { error: true }
-        );
-        return { valid: false };
+        var httpMessage = formatApiError(err && err.message) || "Ticker lookup failed.";
+        if (/unknown ticker/i.test(httpMessage)) {
+          httpMessage = "Ticker lookup failed.";
+        }
+        setTickerStatus("Ticker check could not run: " + httpMessage, {
+          error: true
+        });
+        return { valid: false, errorClass: "provider_error" };
       });
   }
 

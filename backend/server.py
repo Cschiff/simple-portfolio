@@ -287,6 +287,7 @@ def lookup_coingecko(ticker: str) -> dict:
         "valid": False,
         "provider": "coingecko",
         "ticker": ticker,
+        "errorClass": "invalid_symbol",
         "error": f"No CoinGecko coin id '{ticker}'. Use the API id (bitcoin), not the symbol, unless it is unique.",
         "suggestions": [coin_suggestion(coin) for coin in coins[:5]],
     }
@@ -300,6 +301,7 @@ def lookup_finnhub(ticker: str) -> dict:
             "valid": False,
             "provider": "finnhub",
             "ticker": ticker,
+            "errorClass": "config",
             "error": "Missing or invalid FINNHUB_API_KEY in backend/.env.dev",
         }
     params = urllib.parse.urlencode({"q": ticker, "token": api_key})
@@ -321,6 +323,7 @@ def lookup_finnhub(ticker: str) -> dict:
         "valid": False,
         "provider": "finnhub",
         "ticker": ticker,
+        "errorClass": "invalid_symbol",
         "error": f"No Finnhub symbol '{ticker}'.",
         "suggestions": [
             {
@@ -331,6 +334,37 @@ def lookup_finnhub(ticker: str) -> dict:
             for item in results[:5]
         ],
     }
+
+
+def lookup_failure(
+    provider: str,
+    ticker: str,
+    error_class: str,
+    error: str,
+    extra: dict | None = None,
+) -> dict:
+    payload = {
+        "valid": False,
+        "provider": provider,
+        "ticker": ticker,
+        "errorClass": error_class,
+        "error": error,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def classify_lookup_exception(provider: str, ticker: str, exc: BaseException) -> dict:
+    """Map provider lookup failures to a stable errorClass. Keep valid: false."""
+    if isinstance(exc, ProviderRateLimitError):
+        extra = {}
+        if exc.retry_after:
+            extra["retryAfter"] = exc.retry_after
+        return lookup_failure(provider, ticker, "rate_limited", str(exc), extra)
+    if isinstance(exc, ProviderTimeoutError) or is_timeout_exception(exc):
+        return lookup_failure(provider, ticker, "timeout", str(exc) or "Provider request timed out")
+    return lookup_failure(provider, ticker, "provider_error", str(exc) or "Provider lookup failed")
 
 
 def handle_lookup(query: dict[str, list[str]]) -> dict:
@@ -344,13 +378,8 @@ def handle_lookup(query: dict[str, list[str]]) -> dict:
         if provider == "coingecko":
             return lookup_coingecko(ticker)
         return lookup_finnhub(ticker)
-    except RuntimeError as exc:
-        return {
-            "valid": False,
-            "provider": provider,
-            "ticker": ticker,
-            "error": str(exc),
-        }
+    except (ProviderTimeoutError, ProviderRateLimitError, RuntimeError) as exc:
+        return classify_lookup_exception(provider, ticker, exc)
 
 
 def apply_quote_failure(result: dict, exc: Exception) -> None:
