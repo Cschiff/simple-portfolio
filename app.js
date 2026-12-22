@@ -97,7 +97,13 @@
     newPlatformRow: document.getElementById("new-platform-row"),
     newPlatformName: document.getElementById("new-platform-name"),
     newTypeRow: document.getElementById("new-type-row"),
-    newTypeName: document.getElementById("new-type-name")
+    newTypeName: document.getElementById("new-type-name"),
+    importDialog: document.getElementById("import-dialog"),
+    importDiffSummary: document.getElementById("import-diff-summary"),
+    importDiffWarnings: document.getElementById("import-diff-warnings"),
+    importDiffBlock: document.getElementById("import-diff-block"),
+    importConfirm: document.getElementById("btn-import-confirm"),
+    importCancel: document.getElementById("btn-import-cancel")
   };
 
   var API_BASE =
@@ -143,6 +149,8 @@
   /** In-flight refresh promise — mutex so clicks/daily cannot overlap runAttempt (Phase 1). */
   var refreshInFlight = null;
   var revalidateInFlight = null;
+  /** Pending normalized import awaiting Confirm on the preview dialog (Phase 2). */
+  var pendingImport = null;
 
   function defaultState() {
     return {
@@ -2343,6 +2351,448 @@
     URL.revokeObjectURL(url);
   }
 
+  /** Why normalizeOrder would drop this row — used by import preview. */
+  function orderDropReason(order) {
+    if (!order || typeof order !== "object") return "not an object";
+    if (order.side !== "buy" && order.side !== "sell") return "invalid side";
+    var quantity = Number(order.quantity);
+    if (!isFinite(quantity) || quantity <= 0) return "invalid quantity";
+    var price = Number(order.price);
+    if (!isFinite(price) || price < 0) return "invalid price";
+    if (!isOrderDate(order.date)) return "invalid date";
+    return "invalid order";
+  }
+
+  function indexById(items) {
+    var map = {};
+    (items || []).forEach(function (item) {
+      if (item && typeof item.id === "string") map[item.id] = item;
+    });
+    return map;
+  }
+
+  function countOrders(portfolios) {
+    var total = 0;
+    (portfolios || []).forEach(function (portfolio) {
+      (portfolio.assets || []).forEach(function (asset) {
+        if (Array.isArray(asset.orders)) total += asset.orders.length;
+      });
+    });
+    return total;
+  }
+
+  /** Collect silent drops / validation issues from the raw backup before replace. */
+  function collectImportIssues(raw) {
+    var droppedOrders = [];
+    var badQuotes = [];
+    var duplicatePortfolioIds = [];
+    var duplicateAssetIds = [];
+    var seenPortfolios = {};
+    var seenAssets = {};
+
+    (raw.portfolios || []).forEach(function (portfolio) {
+      if (!portfolio || typeof portfolio !== "object") return;
+      var portfolioId = typeof portfolio.id === "string" ? portfolio.id : "";
+      var portfolioName = typeof portfolio.name === "string" ? portfolio.name : portfolioId || "portfolio";
+      if (portfolioId) {
+        if (seenPortfolios[portfolioId]) duplicatePortfolioIds.push(portfolioId);
+        else seenPortfolios[portfolioId] = true;
+      }
+
+      (portfolio.assets || []).forEach(function (asset) {
+        if (!asset || typeof asset !== "object") return;
+        var assetId = typeof asset.id === "string" ? asset.id : "";
+        var assetName = typeof asset.name === "string" ? asset.name : assetId || "asset";
+        if (assetId) {
+          if (seenAssets[assetId]) duplicateAssetIds.push(assetId);
+          else seenAssets[assetId] = true;
+        }
+
+        if (asset.lastQuote && typeof asset.lastQuote === "object") {
+          var quotePrice = Number(asset.lastQuote.price);
+          if (!isFinite(quotePrice)) {
+            badQuotes.push({
+              portfolioId: portfolioId,
+              portfolioName: portfolioName,
+              assetId: assetId,
+              assetName: assetName,
+              detail: "lastQuote.price is not a finite number"
+            });
+          }
+        }
+
+        if (!Array.isArray(asset.orders)) return;
+        asset.orders.forEach(function (order, index) {
+          if (normalizeOrder(order, asset)) return;
+          droppedOrders.push({
+            portfolioId: portfolioId,
+            portfolioName: portfolioName,
+            assetId: assetId,
+            assetName: assetName,
+            index: index,
+            orderId: order && typeof order.id === "string" ? order.id : "",
+            side: order && typeof order.side === "string" ? order.side : "",
+            date: order && typeof order.date === "string" ? order.date : "",
+            reason: orderDropReason(order)
+          });
+        });
+      });
+    });
+
+    return {
+      droppedOrders: droppedOrders,
+      badQuotes: badQuotes,
+      duplicatePortfolioIds: uniqueStrings(duplicatePortfolioIds),
+      duplicateAssetIds: uniqueStrings(duplicateAssetIds)
+    };
+  }
+
+  function uniqueStrings(values) {
+    var seen = {};
+    var out = [];
+    (values || []).forEach(function (value) {
+      if (!value || seen[value]) return;
+      seen[value] = true;
+      out.push(value);
+    });
+    return out;
+  }
+
+  /** Human-readable portfolio/asset/order deltas between current state and normalized import. */
+  function diffStates(current, next) {
+    var currentPortfolios = indexById(current.portfolios);
+    var nextPortfolios = indexById(next.portfolios);
+    var portfoliosAdded = [];
+    var portfoliosRemoved = [];
+    var portfoliosRenamed = [];
+    var assetsAdded = [];
+    var assetsRemoved = [];
+    var assetsRenamed = [];
+
+    Object.keys(nextPortfolios).forEach(function (id) {
+      var incoming = nextPortfolios[id];
+      var existing = currentPortfolios[id];
+      if (!existing) {
+        portfoliosAdded.push({ id: id, name: incoming.name });
+        return;
+      }
+      if (existing.name !== incoming.name) {
+        portfoliosRenamed.push({ id: id, from: existing.name, to: incoming.name });
+      }
+    });
+    Object.keys(currentPortfolios).forEach(function (id) {
+      if (!nextPortfolios[id]) {
+        portfoliosRemoved.push({ id: id, name: currentPortfolios[id].name });
+      }
+    });
+
+    var currentAssets = {};
+    var nextAssets = {};
+    (current.portfolios || []).forEach(function (portfolio) {
+      (portfolio.assets || []).forEach(function (asset) {
+        currentAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
+      });
+    });
+    (next.portfolios || []).forEach(function (portfolio) {
+      (portfolio.assets || []).forEach(function (asset) {
+        nextAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
+      });
+    });
+
+    Object.keys(nextAssets).forEach(function (id) {
+      var incoming = nextAssets[id];
+      var existing = currentAssets[id];
+      if (!existing) {
+        assetsAdded.push({
+          id: id,
+          name: incoming.asset.name,
+          portfolioName: incoming.portfolioName
+        });
+        return;
+      }
+      if (existing.asset.name !== incoming.asset.name) {
+        assetsRenamed.push({
+          id: id,
+          from: existing.asset.name,
+          to: incoming.asset.name,
+          portfolioName: incoming.portfolioName
+        });
+      }
+    });
+    Object.keys(currentAssets).forEach(function (id) {
+      if (!nextAssets[id]) {
+        assetsRemoved.push({
+          id: id,
+          name: currentAssets[id].asset.name,
+          portfolioName: currentAssets[id].portfolioName
+        });
+      }
+    });
+
+    var ordersBefore = countOrders(current.portfolios);
+    var ordersAfter = countOrders(next.portfolios);
+
+    return {
+      portfoliosAdded: portfoliosAdded,
+      portfoliosRemoved: portfoliosRemoved,
+      portfoliosRenamed: portfoliosRenamed,
+      assetsAdded: assetsAdded,
+      assetsRemoved: assetsRemoved,
+      assetsRenamed: assetsRenamed,
+      ordersBefore: ordersBefore,
+      ordersAfter: ordersAfter,
+      orderDelta: ordersAfter - ordersBefore,
+      portfolioCountBefore: (current.portfolios || []).length,
+      portfolioCountAfter: (next.portfolios || []).length,
+      assetCountBefore: Object.keys(currentAssets).length,
+      assetCountAfter: Object.keys(nextAssets).length
+    };
+  }
+
+  function previewImport(parsed, currentState) {
+    var issues = collectImportIssues(parsed);
+    var next = normalizeState(parsed);
+    var oversell = findOversell(next);
+    var diff = diffStates(currentState, next);
+    var rawCurrency = typeof parsed.currency === "string" ? parsed.currency : "";
+    var currencyCoerced = !!rawCurrency && rawCurrency !== "USD";
+    var warningCount =
+      issues.droppedOrders.length +
+      issues.badQuotes.length +
+      issues.duplicatePortfolioIds.length +
+      issues.duplicateAssetIds.length +
+      (currencyCoerced ? 1 : 0);
+
+    return {
+      next: next,
+      diff: diff,
+      issues: issues,
+      oversell: oversell || null,
+      currencyCoerced: currencyCoerced,
+      rawCurrency: rawCurrency || "USD",
+      blocked: !!oversell,
+      hasWarnings: warningCount > 0
+    };
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatCountLine(label, before, after) {
+    var delta = after - before;
+    var deltaText = delta === 0 ? "unchanged" : (delta > 0 ? "+" : "") + delta;
+    return (
+      "<li>" +
+      escapeHtml(label) +
+      ": " +
+      before +
+      " → " +
+      after +
+      " (" +
+      deltaText +
+      ")</li>"
+    );
+  }
+
+  function renderNamedDeltaList(items, formatter) {
+    if (!items || !items.length) return "";
+    return (
+      "<ul class=\"import-diff-list\">" +
+      items
+        .map(function (item) {
+          return "<li>" + formatter(item) + "</li>";
+        })
+        .join("") +
+      "</ul>"
+    );
+  }
+
+  function fillImportPreviewDialog(preview) {
+    var diff = preview.diff;
+    var issues = preview.issues;
+    var summaryParts = [];
+    summaryParts.push("<h3>Changes</h3>");
+    summaryParts.push("<ul class=\"import-diff-list\">");
+    summaryParts.push(
+      formatCountLine("Portfolios", diff.portfolioCountBefore, diff.portfolioCountAfter)
+    );
+    summaryParts.push(formatCountLine("Assets", diff.assetCountBefore, diff.assetCountAfter));
+    summaryParts.push(formatCountLine("Orders", diff.ordersBefore, diff.ordersAfter));
+    if (preview.currencyCoerced) {
+      summaryParts.push(
+        "<li>Currency: " +
+          escapeHtml(preview.rawCurrency) +
+          " → USD (no FX conversion)</li>"
+      );
+    } else {
+      summaryParts.push("<li>Currency: USD</li>");
+    }
+    summaryParts.push("</ul>");
+
+    var named = "";
+    named += renderNamedDeltaList(diff.portfoliosAdded, function (item) {
+      return "Add portfolio “" + escapeHtml(item.name) + "”";
+    });
+    named += renderNamedDeltaList(diff.portfoliosRemoved, function (item) {
+      return "Remove portfolio “" + escapeHtml(item.name) + "”";
+    });
+    named += renderNamedDeltaList(diff.portfoliosRenamed, function (item) {
+      return (
+        "Rename portfolio “" +
+        escapeHtml(item.from) +
+        "” → “" +
+        escapeHtml(item.to) +
+        "”"
+      );
+    });
+    named += renderNamedDeltaList(diff.assetsAdded, function (item) {
+      return (
+        "Add asset “" +
+        escapeHtml(item.name) +
+        "” in “" +
+        escapeHtml(item.portfolioName) +
+        "”"
+      );
+    });
+    named += renderNamedDeltaList(diff.assetsRemoved, function (item) {
+      return (
+        "Remove asset “" +
+        escapeHtml(item.name) +
+        "” from “" +
+        escapeHtml(item.portfolioName) +
+        "”"
+      );
+    });
+    named += renderNamedDeltaList(diff.assetsRenamed, function (item) {
+      return (
+        "Rename asset “" +
+        escapeHtml(item.from) +
+        "” → “" +
+        escapeHtml(item.to) +
+        "”"
+      );
+    });
+    if (named) summaryParts.push(named);
+    els.importDiffSummary.innerHTML = summaryParts.join("");
+
+    var warningParts = [];
+    if (issues.droppedOrders.length) {
+      warningParts.push(
+        "<h3>Orders that would be dropped (" + issues.droppedOrders.length + ")</h3>"
+      );
+      warningParts.push("<ul class=\"import-diff-list\" data-import-dropped-orders>");
+      issues.droppedOrders.forEach(function (drop) {
+        var label =
+          "“" +
+          escapeHtml(drop.assetName) +
+          "” in “" +
+          escapeHtml(drop.portfolioName) +
+          "”";
+        var detail = drop.side ? escapeHtml(drop.side) : "order";
+        if (drop.date) detail += " " + escapeHtml(drop.date);
+        if (drop.orderId) detail += " (" + escapeHtml(drop.orderId) + ")";
+        warningParts.push(
+          "<li>" +
+            label +
+            ": " +
+            detail +
+            " — " +
+            escapeHtml(drop.reason) +
+            "</li>"
+        );
+      });
+      warningParts.push("</ul>");
+    }
+    if (issues.badQuotes.length) {
+      warningParts.push("<h3>Invalid lastQuote</h3>");
+      warningParts.push("<ul class=\"import-diff-list\">");
+      issues.badQuotes.forEach(function (row) {
+        warningParts.push(
+          "<li>“" +
+            escapeHtml(row.assetName) +
+            "” — " +
+            escapeHtml(row.detail) +
+            "</li>"
+        );
+      });
+      warningParts.push("</ul>");
+    }
+    if (issues.duplicatePortfolioIds.length) {
+      warningParts.push(
+        "<h3>Duplicate portfolio ids</h3><ul class=\"import-diff-list\"><li>" +
+          issues.duplicatePortfolioIds.map(escapeHtml).join(", ") +
+          "</li></ul>"
+      );
+    }
+    if (issues.duplicateAssetIds.length) {
+      warningParts.push(
+        "<h3>Duplicate asset ids</h3><ul class=\"import-diff-list\"><li>" +
+          issues.duplicateAssetIds.map(escapeHtml).join(", ") +
+          "</li></ul>"
+      );
+    }
+    if (preview.currencyCoerced) {
+      warningParts.push(
+        "<p>Backup currency “" +
+          escapeHtml(preview.rawCurrency) +
+          "” will be stored as USD with no FX conversion.</p>"
+      );
+    }
+
+    if (warningParts.length) {
+      els.importDiffWarnings.hidden = false;
+      els.importDiffWarnings.innerHTML = warningParts.join("");
+    } else {
+      els.importDiffWarnings.hidden = true;
+      els.importDiffWarnings.innerHTML = "";
+    }
+
+    if (preview.blocked) {
+      els.importDiffBlock.hidden = false;
+      els.importDiffBlock.innerHTML =
+        "<h3>Cannot replace</h3><p>A sell on “" +
+        escapeHtml(preview.oversell) +
+        "” is larger than the shares bought before that date.</p>";
+      els.importConfirm.disabled = true;
+      els.importConfirm.title = "Fix the oversell in the backup before importing.";
+    } else {
+      els.importDiffBlock.hidden = true;
+      els.importDiffBlock.innerHTML = "";
+      els.importConfirm.disabled = false;
+      els.importConfirm.removeAttribute("title");
+    }
+  }
+
+  function closeImportPreview() {
+    pendingImport = null;
+    if (els.importDialog.open) els.importDialog.close();
+  }
+
+  function applyPendingImport() {
+    if (!pendingImport || pendingImport.blocked) return;
+    var next = pendingImport.next;
+    pendingImport = null;
+    if (els.importDialog.open) els.importDialog.close();
+    state = next;
+    selectedPortfolioId = null;
+    editingAssetId = null;
+    historyAssetId = null;
+    orderAssetId = null;
+    editingOrderId = null;
+    inlineEdit = null;
+    saveState();
+    render();
+    updateHealthWatch();
+    updateDailyRefreshWatch();
+    if (hasUnvalidatedTickers()) checkBackend();
+    maybeRunDailyRefresh();
+  }
+
   function importJson(file) {
     if (!file) return;
     var reader = new FileReader();
@@ -2353,25 +2803,10 @@
           alert("That file is not a valid portfolio backup.");
           return;
         }
-        if (!confirm("Replace all current portfolios with this backup?")) return;
-        var next = normalizeState(parsed);
-        var oversell = findOversell(next);
-        if (oversell) {
-          alert(
-            'Cannot import: a sell on "' +
-              oversell +
-              '" is larger than the shares bought before that date.'
-          );
-          return;
-        }
-        state = next;
-        selectedPortfolioId = null;
-        saveState();
-        render();
-        updateHealthWatch();
-        updateDailyRefreshWatch();
-        if (hasUnvalidatedTickers()) checkBackend();
-        maybeRunDailyRefresh();
+        var preview = previewImport(parsed, state);
+        pendingImport = preview;
+        fillImportPreviewDialog(preview);
+        if (!els.importDialog.open) els.importDialog.showModal();
       } catch (err) {
         alert("Could not read that JSON file.");
       }
@@ -2459,6 +2894,22 @@
     importJson(file);
     event.target.value = "";
   });
+  if (els.importCancel) {
+    els.importCancel.addEventListener("click", closeImportPreview);
+  }
+  if (els.importConfirm) {
+    els.importConfirm.addEventListener("click", applyPendingImport);
+  }
+  if (els.importDialog) {
+    els.importDialog.addEventListener("cancel", function () {
+      pendingImport = null;
+    });
+    els.importDialog.addEventListener("close", function () {
+      // Escape / backdrop dismiss: drop pending without applying.
+      // Confirm path clears pendingImport before close.
+      if (pendingImport) pendingImport = null;
+    });
+  }
   els.assetType.addEventListener("change", function () {
     if (!editingAssetId) {
       els.assetCustom.checked = defaultCustom(els.assetType.value);

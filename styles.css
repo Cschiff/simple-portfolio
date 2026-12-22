@@ -765,6 +765,66 @@ dialog::backdrop {
   margin-top: 6px;
 }
 
+.import-dialog {
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+}
+
+.import-dialog h2 {
+  font-size: 1.15rem;
+  margin: 0;
+}
+
+.import-diff-section {
+  display: grid;
+  gap: 8px;
+}
+
+.import-diff-section h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.import-diff-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 4px;
+}
+
+.import-diff-list li {
+  color: var(--text);
+}
+
+.import-diff-warnings {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--medium-bg);
+  border: 1px solid #f0e0a8;
+}
+
+.import-diff-block {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--danger-bg);
+  border: 1px solid #f0c4c4;
+  color: var(--danger);
+}
+
+.import-diff-block h3 {
+  color: var(--danger);
+}
+
+#import-dialog .dialog-actions {
+  margin-top: 8px;
+}
+
+#import-dialog .btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .type-cash { background: var(--type-cash); }
 .type-stocks { background: var(--type-stocks); }
 .type-bonds { background: var(--type-bonds); }

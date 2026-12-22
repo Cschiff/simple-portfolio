@@ -283,6 +283,20 @@
       </form>
     </dialog>
 
+    <dialog id="import-dialog" class="dialog-wide">
+      <div class="import-dialog">
+        <h2 id="import-dialog-title">Import preview</h2>
+        <p class="muted">Review what would change before replacing your current portfolios.</p>
+        <div id="import-diff-summary" class="import-diff-section"></div>
+        <div id="import-diff-warnings" class="import-diff-section" hidden></div>
+        <div id="import-diff-block" class="import-diff-section import-diff-block" hidden></div>
+        <div class="dialog-actions">
+          <button type="button" id="btn-import-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="btn-import-confirm" class="btn btn-primary">Confirm replace</button>
+        </div>
+      </div>
+    </dialog>
+
     <script src="orders.js"></script>
     <script src="app.js"></script>
   </body>

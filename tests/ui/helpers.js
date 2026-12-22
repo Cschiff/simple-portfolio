@@ -392,8 +392,28 @@ async function writeTempJson(filePath, data) {
   fs.writeFileSync(filePath, typeof data === "string" ? data : JSON.stringify(data, null, 2));
 }
 
-async function importJsonFile(page, filePath) {
+/**
+ * Import a JSON backup via the file input.
+ * By default waits for the Phase 2 preview dialog and clicks Confirm replace.
+ * Options:
+ * - preview: false — no dialog expected (invalid JSON / schema); return after file set
+ * - confirm: false — click Cancel (leave current state)
+ * - confirm: "leave-open" — leave the preview dialog open for assertions
+ */
+async function importJsonFile(page, filePath, options) {
+  const opts = options || {};
   await page.locator("#import-file").setInputFiles(filePath);
+  if (opts.preview === false) return;
+
+  const dialog = page.locator("#import-dialog");
+  await expect(dialog).toBeVisible();
+  if (opts.confirm === "leave-open") return;
+  if (opts.confirm === false) {
+    await page.locator("#btn-import-cancel").click();
+  } else {
+    await page.locator("#btn-import-confirm").click();
+  }
+  await expect(dialog).toBeHidden();
 }
 
 async function exportState(page) {
