@@ -24,8 +24,9 @@ function listedAsset(overrides) {
   );
 }
 
-describe("bug regression helpers", function () {
-  it("Bug 8: string lastQuote.price is reported as an invalid quote", function () {
+describe("import quote validation", function () {
+  // Bug 8: import keeps string lastQuote.price with no warning
+  it("reports a string lastQuote.price as an invalid quote", function () {
     const doc = {
       version: 1,
       portfolios: [
@@ -46,8 +47,11 @@ describe("bug regression helpers", function () {
       "non-numeric lastQuote.price must be listed as an invalid quote"
     );
   });
+});
 
-  it("Bug A: mixed CoinGecko+Finnhub refresh timeout includes the sequential CoinGecko call", function () {
+describe("quote refresh timeout budget", function () {
+  // Bug A: mixed CoinGecko+Finnhub timeout budget
+  it("includes the sequential CoinGecko call when Finnhub quotes are also requested", function () {
     const pending = [
       { id: "btc", provider: "coingecko", ticker: "bitcoin" },
       { id: "aapl", provider: "finnhub", ticker: "AAPL" }
@@ -65,8 +69,11 @@ describe("bug regression helpers", function () {
         ")"
     );
   });
+});
 
-  it("Bug D: impossible calendar dates fail order validation", function () {
+describe("order date and fee validation", function () {
+  // Bug D: impossible calendar dates pass order validation
+  it("rejects impossible calendar dates", function () {
     assert.equal(Orders.isOrderDate("2026-13-40"), false);
     assert.equal(
       Orders.normalizeOrder(
@@ -110,7 +117,8 @@ describe("bug regression helpers", function () {
     assert.equal(issues.droppedOrders[0].reason, "invalid date");
   });
 
-  it("Bug E: negative order fees are dropped or warned, not coerced to 0", function () {
+  // Bug E: negative order fees become 0 with no import warning
+  it("drops or warns on negative fees instead of coercing them to 0", function () {
     const order = {
       id: "neg-fee",
       side: "buy",

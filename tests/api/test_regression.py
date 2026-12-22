@@ -1,4 +1,4 @@
-"""Regression tests for confirmed backend bugs. These assert the correct behavior."""
+"""API regression tests. These assert the correct behavior."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from unittest.mock import patch
 from test_backend import BackendApiTests, _json_error
 
 
-class BugRegressionApiTests(BackendApiTests):
+class RegressionApiTests(BackendApiTests):
     """Only the methods defined here should run; inherited cases stay on BackendApiTests."""
 
-    def test_bug4_provider_json_parse_error_on_quotes_is_not_client_invalid_json(self):
+    # Bug 4: provider JSON parse error on POST /api/quotes returns 400 Invalid JSON
+    def test_provider_json_parse_error_on_quotes_is_not_client_invalid_json(self):
         def boom(url, headers=None):
             raise json.JSONDecodeError("Expecting value", "not-json", 0)
 
@@ -71,8 +72,8 @@ def server_module():
 def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
     suite.addTest(
-        BugRegressionApiTests(
-            "test_bug4_provider_json_parse_error_on_quotes_is_not_client_invalid_json"
+        RegressionApiTests(
+            "test_provider_json_parse_error_on_quotes_is_not_client_invalid_json"
         )
     )
     return suite
