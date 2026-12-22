@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -201,6 +202,74 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(failed_by_id["aapl"]["price"], 190.25)
         self.assertTrue(failed_by_id["aapl"]["cached"])
         self.assertIn("Using last stored price.", failed_by_id["aapl"]["error"])
+        self.assertEqual(failed_by_id["btc"]["asOf"], server.utc_today())
+        self.assertEqual(failed_by_id["aapl"]["asOf"], server.utc_today())
+
+    def test_phase5_cache_reuse_respects_max_age(self):
+        status, payload = _json_request(
+            "POST",
+            self.base + "/api/quotes",
+            {
+                "currency": "USD",
+                "quotes": [
+                    {"id": "btc", "provider": "coingecko", "ticker": "bitcoin"},
+                    {"id": "aapl", "provider": "finnhub", "ticker": "AAPL"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in payload["quotes"]}
+        self.assertEqual(by_id["btc"]["price"], 42000.5)
+        self.assertEqual(by_id["aapl"]["price"], 190.25)
+
+        utc_today = datetime.now(timezone.utc).date()
+        within_age = (utc_today - timedelta(days=server.MAX_CACHE_AGE_DAYS)).isoformat()
+        too_old = (utc_today - timedelta(days=server.MAX_CACHE_AGE_DAYS + 1)).isoformat()
+
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute(
+                "UPDATE daily_prices SET date = ? WHERE provider = ? AND ticker = ?",
+                (within_age, "coingecko", "bitcoin"),
+            )
+            conn.execute(
+                "UPDATE daily_prices SET date = ? WHERE provider = ? AND ticker = ?",
+                (too_old, "finnhub", "AAPL"),
+            )
+            conn.commit()
+
+        self.provider_mode = "fail"
+        status, failed = _json_request(
+            "POST",
+            self.base + "/api/quotes",
+            {
+                "currency": "USD",
+                "quotes": [
+                    {"id": "btc", "provider": "coingecko", "ticker": "bitcoin"},
+                    {"id": "aapl", "provider": "finnhub", "ticker": "AAPL"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        failed_by_id = {item["id"]: item for item in failed["quotes"]}
+
+        self.assertEqual(failed_by_id["btc"]["price"], 42000.5)
+        self.assertTrue(failed_by_id["btc"]["cached"])
+        self.assertEqual(failed_by_id["btc"]["asOf"], within_age)
+        self.assertIn("Using last stored price.", failed_by_id["btc"]["error"])
+
+        self.assertIsNone(failed_by_id["aapl"]["price"])
+        self.assertFalse(failed_by_id["aapl"]["cached"])
+        self.assertIn("older than 7 days", failed_by_id["aapl"]["error"])
+        self.assertIn(too_old, failed_by_id["aapl"]["error"])
+        self.assertNotIn("Using last stored price.", failed_by_id["aapl"]["error"])
+
+        with sqlite3.connect(server.DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT provider, ticker, date, price FROM daily_prices ORDER BY ticker"
+            ).fetchall()
+        stored = {(row[0], row[1]): (row[2], row[3]) for row in rows}
+        self.assertEqual(stored[("coingecko", "bitcoin")], (within_age, 42000.5))
+        self.assertEqual(stored[("finnhub", "AAPL")], (too_old, 190.25))
 
     def test_f26_load_env_files_from_temp_dir_not_real_secrets(self):
         real_env = BACKEND / ".env.dev"
