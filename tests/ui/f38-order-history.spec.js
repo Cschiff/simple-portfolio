@@ -107,6 +107,9 @@ test.describe("F38 order history", function () {
     await expect(assetRow(page, "Temp")).toBeVisible();
 
     await page.locator("#import-file").setInputFiles(exportPath);
+    await expect(page.locator("#import-dialog")).toBeVisible();
+    await page.locator("#btn-import-confirm").click();
+    await expect(page.locator("#import-dialog")).toBeHidden();
     await expect(page.locator("#view-overview")).toBeVisible();
     await page.locator(".card").filter({ hasText: "Orders" }).click();
     await expect(assetRow(page, "ABC")).toBeVisible();
