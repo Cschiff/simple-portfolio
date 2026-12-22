@@ -5,8 +5,15 @@
   var DEFAULT_TYPES = ["Cash", "Stocks", "Bonds", "Crypto", "Real Estate", "Other"];
   var DEFAULT_PLATFORMS = ["Binance", "Nexo", "Interactive Brokers"];
   var RISK_LEVELS = ["Low", "Medium", "High"];
-  /** Client abort budget for quote fetch; backend provider timeout is 20s (F25). */
-  var QUOTE_FETCH_TIMEOUT_MS = 25000;
+  /** Floor for client quote abort; backend per-call timeout is 20s (F25 / Phase 1). */
+  var QUOTE_TIMEOUT_FLOOR_MS = 25000;
+  /** Soft cap so a huge Finnhub set cannot hang the UI forever. */
+  var QUOTE_TIMEOUT_CAP_MS = 120000;
+  /** Matches backend FINNHUB_WORKERS — used to size the client abort budget. */
+  var FINNHUB_CONCURRENCY = 3;
+  var BACKEND_PROVIDER_TIMEOUT_MS = 20000;
+  /** @deprecated Prefer quoteFetchTimeoutMs(uniqueFinnhubCount); kept as floor default. */
+  var QUOTE_FETCH_TIMEOUT_MS = QUOTE_TIMEOUT_FLOOR_MS;
   /** Total attempts for timeout failures only — hard errors try once (F25). */
   var QUOTE_MAX_ATTEMPTS = 3;
   /** Coarse same-day check while the page stays open (F28); not frequent polling. */
@@ -133,6 +140,8 @@
   var healthWatchTimer = null;
   var dailyRefreshTimer = null;
   var dailyRefreshInFlight = false;
+  /** In-flight refresh promise — mutex so clicks/daily cannot overlap runAttempt (Phase 1). */
+  var refreshInFlight = null;
   var revalidateInFlight = null;
 
   function defaultState() {
@@ -959,16 +968,52 @@
     });
   }
 
+  /**
+   * Client abort budget from unique Finnhub symbols and concurrency:
+   * max(25s, ceil(uniqueFinnhub / workers) * 20s + 5s), soft-capped at 120s.
+   */
+  function quoteFetchTimeoutMs(uniqueFinnhubCount) {
+    var count = Math.max(0, Number(uniqueFinnhubCount) || 0);
+    var waves = count === 0 ? 1 : Math.ceil(count / FINNHUB_CONCURRENCY);
+    var sized = waves * BACKEND_PROVIDER_TIMEOUT_MS + 5000;
+    return Math.min(QUOTE_TIMEOUT_CAP_MS, Math.max(QUOTE_TIMEOUT_FLOOR_MS, sized));
+  }
+
+  function countUniqueFinnhub(requests) {
+    var seen = {};
+    var n = 0;
+    (requests || []).forEach(function (req) {
+      if (!req || String(req.provider || "").toLowerCase() !== "finnhub") return;
+      var key = String(req.ticker || "")
+        .trim()
+        .toUpperCase();
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      n += 1;
+    });
+    return n;
+  }
+
   /** Client abort and/or backend-tagged timeout — only these use the 3-attempt path (F25). */
   function isTimeoutError(err) {
     if (!err) return false;
     if (err.name === "AbortError" || err.code === "TIMEOUT") return true;
     var msg = String(err.message || err).toLowerCase();
+    // HTTP 429 / rate-limit is a hard error — never treat as timeout (F25 / Phase 1).
+    if (
+      msg.indexOf("429") !== -1 ||
+      msg.indexOf("rate limit") !== -1 ||
+      msg.indexOf("rate limited") !== -1 ||
+      msg.indexOf("retry-after") !== -1
+    ) {
+      return false;
+    }
     return msg.indexOf("timed out") !== -1 || msg.indexOf("timeout") !== -1;
   }
 
   function isQuoteTimeout(quote) {
     if (!quote) return false;
+    if (quote.rateLimited === true) return false;
     if (quote.timeout === true) return true;
     return !!(quote.error && isTimeoutError({ message: quote.error }));
   }
@@ -1143,6 +1188,9 @@
   }
 
   function refreshPrices() {
+    // Mutex: overlapping click/daily shares the in-flight cycle; never starts a second POST.
+    if (refreshInFlight) return refreshInFlight;
+
     var requests = allAssets()
       .filter(function (asset) {
         return !asset.custom && asset.provider && asset.ticker;
@@ -1156,7 +1204,7 @@
       });
     if (!requests.length) {
       setPriceStatus("Add a price source and ticker to an asset first.");
-      return;
+      return Promise.resolve({ skipped: true, reason: "empty" });
     }
 
     var assetsById = {};
@@ -1189,6 +1237,7 @@
     }
 
     function runAttempt() {
+      var timeoutMs = quoteFetchTimeoutMs(countUniqueFinnhub(pending));
       setPriceStatus(
         attempt === 1
           ? "Refreshing prices..."
@@ -1198,11 +1247,15 @@
               QUOTE_MAX_ATTEMPTS +
               ")..."
       );
-      return fetchJsonWithTimeout(API_BASE + "/api/quotes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ quotes: pending, currency: "USD" })
-      })
+      return fetchJsonWithTimeout(
+        API_BASE + "/api/quotes",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ quotes: pending, currency: "USD" })
+        },
+        timeoutMs
+      )
         .then(function (payload) {
           var byId = {};
           (payload.quotes || []).forEach(function (quote) {
@@ -1260,7 +1313,17 @@
         });
     }
 
-    runAttempt();
+    refreshInFlight = runAttempt().then(
+      function () {
+        refreshInFlight = null;
+        return { skipped: false };
+      },
+      function (err) {
+        refreshInFlight = null;
+        throw err;
+      }
+    );
+    return refreshInFlight;
   }
 
   /** F28: one scheduled refresh per local day while the page is open (reuses F25). */
@@ -1270,15 +1333,24 @@
     if (backendOnline !== true) return;
     var today = localDateString();
     if (state.lastDailyRefreshDate === today) return;
+    // Do not consume the day if another refresh is already running (Phase 1 mutex).
+    if (refreshInFlight) return;
 
     dailyRefreshInFlight = true;
-    state.lastDailyRefreshDate = today;
-    saveState();
-    try {
-      refreshPrices();
-    } finally {
+    var cycle = refreshPrices();
+    if (!cycle || typeof cycle.then !== "function") {
       dailyRefreshInFlight = false;
+      return;
     }
+    return cycle
+      .then(function () {
+        // Commit date only after the attempt cycle settles (success, hard errors, or empty).
+        state.lastDailyRefreshDate = today;
+        saveState();
+      })
+      .finally(function () {
+        dailyRefreshInFlight = false;
+      });
   }
 
   function updateDailyRefreshWatch() {

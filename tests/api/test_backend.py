@@ -84,19 +84,18 @@ class BackendApiTests(unittest.TestCase):
             os.environ["COINGECKO_API_KEY"] = cls._old_gecko
         cls._tmpdir.cleanup()
 
-    def setUp(self):
-        self.provider_mode = "ok"
-        self.provider_calls = []
-        with sqlite3.connect(server.DB_PATH) as conn:
-            conn.execute("DELETE FROM daily_prices")
-            conn.commit()
-
+    def _make_fake_http(self):
         def fake_http_get_json(url, headers=None):
             self.provider_calls.append(url)
             if "api.coingecko.com" not in url and "finnhub.io" not in url:
                 raise AssertionError("unexpected provider URL: %s" % url)
             if self.provider_mode == "fail":
                 raise RuntimeError("provider unavailable")
+            if self.provider_mode == "429":
+                raise server.ProviderRateLimitError(
+                    "HTTP 429: rate limited (Retry-After: 45)",
+                    retry_after="45",
+                )
             parsed = urllib.parse.urlparse(url)
             query = urllib.parse.parse_qs(parsed.query)
             if "coingecko.com" in url and parsed.path.endswith("/simple/price"):
@@ -111,7 +110,18 @@ class BackendApiTests(unittest.TestCase):
                 return {"c": 190.25, "t": 1711929600}
             raise AssertionError("unhandled provider URL: %s" % url)
 
-        self._http_patch = patch.object(server, "http_get_json", side_effect=fake_http_get_json)
+        return fake_http_get_json
+
+    def setUp(self):
+        self.provider_mode = "ok"
+        self.provider_calls = []
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute("DELETE FROM daily_prices")
+            conn.commit()
+
+        self._http_patch = patch.object(
+            server, "http_get_json", side_effect=self._make_fake_http()
+        )
         self._http_patch.start()
 
     def tearDown(self):
@@ -258,6 +268,74 @@ class BackendApiTests(unittest.TestCase):
         app_js = (REPO / "app.js").read_text(encoding="utf-8")
         self.assertNotIn("/api/metrics", app_js)
         self.assertNotIn("api/metrics", app_js)
+
+    def test_phase1_finnhub_dedupes_duplicate_tickers(self):
+        status, payload = _json_request(
+            "POST",
+            self.base + "/api/quotes",
+            {
+                "currency": "USD",
+                "quotes": [
+                    {"id": "a1", "provider": "finnhub", "ticker": "AAPL"},
+                    {"id": "a2", "provider": "finnhub", "ticker": "aapl"},
+                    {"id": "m1", "provider": "finnhub", "ticker": "MSFT"},
+                    {"id": "btc", "provider": "coingecko", "ticker": "bitcoin"},
+                    {"id": "btc2", "provider": "coingecko", "ticker": "bitcoin"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in payload["quotes"]}
+        self.assertEqual(by_id["a1"]["price"], 190.25)
+        self.assertEqual(by_id["a2"]["price"], 190.25)
+        self.assertEqual(by_id["m1"]["price"], 190.25)
+        self.assertEqual(by_id["btc"]["price"], 42000.5)
+        self.assertEqual(by_id["btc2"]["price"], 42000.5)
+
+        finnhub_quote_urls = [
+            url
+            for url in self.provider_calls
+            if "finnhub.io" in url and "/quote" in url
+        ]
+        symbols = []
+        for url in finnhub_quote_urls:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            symbols.append((query.get("symbol") or [""])[0].upper())
+        self.assertEqual(sorted(symbols), ["AAPL", "MSFT"])
+
+        gecko_urls = [
+            url
+            for url in self.provider_calls
+            if "coingecko.com" in url and "/simple/price" in url
+        ]
+        self.assertEqual(len(gecko_urls), 1)
+
+    def test_phase1_http_429_is_hard_error_with_retry_after(self):
+        self.provider_mode = "429"
+        status, payload = _json_request(
+            "POST",
+            self.base + "/api/quotes",
+            {
+                "currency": "USD",
+                "quotes": [
+                    {"id": "a1", "provider": "finnhub", "ticker": "AAPL"},
+                    {"id": "a2", "provider": "finnhub", "ticker": "AAPL"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in payload["quotes"]}
+        for asset_id in ("a1", "a2"):
+            self.assertTrue(by_id[asset_id].get("rateLimited"))
+            self.assertFalse(by_id[asset_id].get("timeout"))
+            self.assertEqual(by_id[asset_id].get("retryAfter"), "45")
+            self.assertIn("Retry-After: 45", by_id[asset_id]["error"])
+        finnhub_quote_urls = [
+            url
+            for url in self.provider_calls
+            if "finnhub.io" in url and "/quote" in url
+        ]
+        self.assertEqual(len(finnhub_quote_urls), 1)
 
 
 if __name__ == "__main__":
