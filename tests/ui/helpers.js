@@ -557,5 +557,7 @@ module.exports = {
   openPortfolio,
   seedStorage,
   seedLastGood,
-  readStorageKey
+  readStorageKey,
+  stubBackend,
+  attachDialogs
 };

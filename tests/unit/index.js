@@ -4,3 +4,4 @@
 require("./indicators.test.js");
 require("./storage.test.js");
 require("./quotes.test.js");
+require("./regression.test.js");
