@@ -6,7 +6,6 @@ const {
   expect,
   STORAGE_KEY,
   LAST_GOOD_KEY,
-  CORRUPT_KEY,
   money,
   readState,
   assetRow,
