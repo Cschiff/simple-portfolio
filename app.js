@@ -2,6 +2,10 @@
   "use strict";
 
   var STORAGE_KEY = "finance-portfolios-v1";
+  /** Previous successful primary document — used when primary fails to load (Phase 3). */
+  var LAST_GOOD_KEY = "finance-portfolios-v1-last-good";
+  /** Raw bytes preserved when primary JSON/schema load fails (Phase 3). */
+  var CORRUPT_KEY = "finance-portfolios-v1-corrupt";
   var DEFAULT_TYPES = ["Cash", "Stocks", "Bonds", "Crypto", "Real Estate", "Other"];
   var DEFAULT_PLATFORMS = ["Binance", "Nexo", "Interactive Brokers"];
   var RISK_LEVELS = ["Low", "Medium", "High"];
@@ -103,7 +107,18 @@
     importDiffWarnings: document.getElementById("import-diff-warnings"),
     importDiffBlock: document.getElementById("import-diff-block"),
     importConfirm: document.getElementById("btn-import-confirm"),
-    importCancel: document.getElementById("btn-import-cancel")
+    importCancel: document.getElementById("btn-import-cancel"),
+    recoveryBanner: document.getElementById("storage-recovery-banner"),
+    recoveryMessage: document.getElementById("storage-recovery-message"),
+    recoveryExportRaw: document.getElementById("btn-recovery-export-raw"),
+    recoveryRestore: document.getElementById("btn-recovery-restore"),
+    recoveryDismiss: document.getElementById("btn-recovery-dismiss"),
+    tabBanner: document.getElementById("storage-tab-banner"),
+    tabReload: document.getElementById("btn-tab-reload"),
+    tabKeep: document.getElementById("btn-tab-keep"),
+    loadBanner: document.getElementById("storage-load-banner"),
+    loadMessage: document.getElementById("storage-load-message"),
+    loadDismiss: document.getElementById("btn-load-dismiss")
   };
 
   var API_BASE =
@@ -133,6 +148,12 @@
   var isCustomAsset = Orders.isCustomAsset;
 
   var loadedValidStorage = false;
+  /** Set when primary localStorage failed parse/validate; raw kept for export (Phase 3). */
+  var storageRecovery = null;
+  /** One-time load warnings (e.g. dropped orders) after a successful normalize (Phase 3). */
+  var loadWarnings = null;
+  /** Another tab wrote the primary key while this page is open (Phase 3). */
+  var tabConflict = false;
   var state = loadState();
   if (loadedValidStorage) saveState();
   var selectedPortfolioId = null;
@@ -198,6 +219,42 @@
     });
   }
 
+  /**
+   * Explicit schema path for known document versions. Stays on version 1 unless an
+   * incompatible bump is required. Unknown future versions refuse clearly (Phase 3).
+   */
+  function migrateState(data) {
+    if (!data || typeof data !== "object") {
+      return { ok: false, error: "Portfolio data is not an object.", data: null };
+    }
+    var version = data.version;
+    if (version === 1) {
+      return { ok: true, data: data };
+    }
+    if (typeof version === "number" && isFinite(version) && version > 1) {
+      return {
+        ok: false,
+        error:
+          "Unsupported portfolio version " +
+          version +
+          ". This app supports version 1 only.",
+        data: null
+      };
+    }
+    if (typeof version === "number" && isFinite(version) && version < 1) {
+      return {
+        ok: false,
+        error: "Unsupported portfolio version " + version + ".",
+        data: null
+      };
+    }
+    return {
+      ok: false,
+      error: "Missing or unknown portfolio version. This app supports version 1.",
+      data: null
+    };
+  }
+
   function normalizeState(data) {
     var next = defaultState();
     // F10: USD is the only money base; coerce older imports (EUR/GBP/…) to USD without FX.
@@ -246,14 +303,46 @@
     return next;
   }
 
+  function enterCorruptRecovery(raw, reason) {
+    storageRecovery = {
+      raw: typeof raw === "string" ? raw : "",
+      reason: reason || "Stored portfolio data could not be loaded."
+    };
+    try {
+      if (storageRecovery.raw) localStorage.setItem(CORRUPT_KEY, storageRecovery.raw);
+    } catch (err) {
+      // Keep in-memory raw even if localStorage refuses the corrupt copy.
+    }
+    loadedValidStorage = false;
+    return defaultState();
+  }
+
   function loadState() {
+    storageRecovery = null;
+    loadWarnings = null;
+    loadedValidStorage = false;
     try {
       var raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return defaultState();
-      var parsed = JSON.parse(raw);
-      if (!isValidState(parsed)) return defaultState();
+      var parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (parseErr) {
+        return enterCorruptRecovery(raw, "Stored portfolio data is not valid JSON.");
+      }
+      var migrated = migrateState(parsed);
+      if (!migrated.ok) {
+        return enterCorruptRecovery(raw, migrated.error);
+      }
+      if (!isValidState(migrated.data)) {
+        return enterCorruptRecovery(raw, "Stored portfolio data failed validation.");
+      }
+      var issues = collectImportIssues(migrated.data);
+      if (issues.droppedOrders.length) {
+        loadWarnings = { droppedOrders: issues.droppedOrders.slice() };
+      }
       loadedValidStorage = true;
-      return normalizeState(parsed);
+      return normalizeState(migrated.data);
     } catch (err) {
       return defaultState();
     }
@@ -270,7 +359,35 @@
       return false;
     }
     recomputeOrderResults(state);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    var payload = JSON.stringify(state);
+    var previous = null;
+    try {
+      previous = localStorage.getItem(STORAGE_KEY);
+    } catch (readErr) {
+      previous = null;
+    }
+    try {
+      localStorage.setItem(STORAGE_KEY, payload);
+    } catch (writeErr) {
+      alert(
+        "Could not save portfolios to this browser (storage full or blocked). " +
+          "Export a backup now so you do not lose your changes. " +
+          "The previously saved document was left intact."
+      );
+      return false;
+    }
+    if (previous && previous !== payload) {
+      try {
+        localStorage.setItem(LAST_GOOD_KEY, previous);
+      } catch (snapshotErr) {
+        // Primary save succeeded; last-good is best-effort.
+      }
+    }
+    try {
+      localStorage.removeItem(CORRUPT_KEY);
+    } catch (clearErr) {
+      // ignore
+    }
     return true;
   }
 
@@ -1614,6 +1731,184 @@
       if (els.orderDialog && els.orderDialog.open) els.orderDialog.close();
       renderOverview();
     }
+    updateStorageBanners();
+  }
+
+  function updateStorageBanners() {
+    if (els.recoveryBanner) {
+      if (storageRecovery) {
+        els.recoveryBanner.hidden = false;
+        if (els.recoveryMessage) {
+          els.recoveryMessage.textContent =
+            storageRecovery.reason ||
+            "Stored portfolio data could not be loaded.";
+        }
+        if (els.recoveryRestore) {
+          var hasLastGood = false;
+          try {
+            hasLastGood = !!localStorage.getItem(LAST_GOOD_KEY);
+          } catch (err) {
+            hasLastGood = false;
+          }
+          els.recoveryRestore.disabled = !hasLastGood;
+          els.recoveryRestore.title = hasLastGood
+            ? ""
+            : "No last-good snapshot is available in this browser.";
+        }
+      } else {
+        els.recoveryBanner.hidden = true;
+      }
+    }
+
+    if (els.tabBanner) {
+      els.tabBanner.hidden = !tabConflict;
+    }
+
+    if (els.loadBanner) {
+      if (
+        loadWarnings &&
+        loadWarnings.droppedOrders &&
+        loadWarnings.droppedOrders.length
+      ) {
+        els.loadBanner.hidden = false;
+        if (els.loadMessage) {
+          var count = loadWarnings.droppedOrders.length;
+          var sample = loadWarnings.droppedOrders
+            .slice(0, 3)
+            .map(function (drop) {
+              return (
+                (drop.assetName || "asset") +
+                " (" +
+                (drop.reason || "invalid order") +
+                ")"
+              );
+            })
+            .join("; ");
+          els.loadMessage.textContent =
+            count +
+            " order" +
+            (count === 1 ? " was" : "s were") +
+            " dropped while loading saved data: " +
+            sample +
+            (count > 3 ? "…" : "") +
+            ".";
+        }
+      } else {
+        els.loadBanner.hidden = true;
+      }
+    }
+  }
+
+  function downloadTextFile(filename, text, mimeType) {
+    var blob = new Blob([text], { type: mimeType || "application/json" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportCorruptRaw() {
+    if (!storageRecovery || !storageRecovery.raw) {
+      alert("No corrupt raw data is available to export.");
+      return;
+    }
+    var stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(
+      "portfolios-corrupt-" + stamp + ".json",
+      storageRecovery.raw,
+      "application/json"
+    );
+  }
+
+  function restoreLastGood() {
+    var raw = null;
+    try {
+      raw = localStorage.getItem(LAST_GOOD_KEY);
+    } catch (err) {
+      raw = null;
+    }
+    if (!raw) {
+      alert("No last-good snapshot is available to restore.");
+      return;
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (parseErr) {
+      alert("The last-good snapshot is not valid JSON.");
+      return;
+    }
+    var migrated = migrateState(parsed);
+    if (!migrated.ok || !isValidState(migrated.data)) {
+      alert(
+        (migrated && migrated.error) ||
+          "The last-good snapshot failed validation and cannot be restored."
+      );
+      return;
+    }
+    state = normalizeState(migrated.data);
+    storageRecovery = null;
+    loadWarnings = null;
+    selectedPortfolioId = null;
+    editingAssetId = null;
+    historyAssetId = null;
+    orderAssetId = null;
+    editingOrderId = null;
+    inlineEdit = null;
+    tabConflict = false;
+    try {
+      localStorage.removeItem(CORRUPT_KEY);
+    } catch (clearErr) {
+      // ignore
+    }
+    if (!saveState()) {
+      alert(
+        "Restored last-good into memory, but could not write it to this browser. Export a backup now."
+      );
+    }
+    render();
+    updateHealthWatch();
+    updateDailyRefreshWatch();
+    if (hasUnvalidatedTickers()) checkBackend();
+    maybeRunDailyRefresh();
+  }
+
+  function dismissCorruptToEmpty() {
+    storageRecovery = null;
+    loadWarnings = null;
+    selectedPortfolioId = null;
+    editingAssetId = null;
+    historyAssetId = null;
+    orderAssetId = null;
+    editingOrderId = null;
+    inlineEdit = null;
+    state = defaultState();
+    try {
+      localStorage.removeItem(CORRUPT_KEY);
+    } catch (clearCorrupt) {
+      // ignore
+    }
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (clearPrimary) {
+      // ignore
+    }
+    // Intentionally leave last-good so the user can still restore later via a future recovery path.
+    render();
+  }
+
+  function dismissLoadWarnings() {
+    loadWarnings = null;
+    updateStorageBanners();
+  }
+
+  function keepEditingAfterTabConflict() {
+    tabConflict = false;
+    updateStorageBanners();
   }
 
   function renderOverview() {
@@ -2339,16 +2634,12 @@
   }
 
   function exportJson() {
-    var blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-    var url = URL.createObjectURL(blob);
-    var link = document.createElement("a");
     var stamp = new Date().toISOString().slice(0, 10);
-    link.href = url;
-    link.download = "portfolios-" + stamp + ".json";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      "portfolios-" + stamp + ".json",
+      JSON.stringify(state, null, 2),
+      "application/json"
+    );
   }
 
   /** Why normalizeOrder would drop this row — used by import preview. */
@@ -2799,11 +3090,19 @@
     reader.onload = function () {
       try {
         var parsed = JSON.parse(reader.result);
-        if (!isValidState(parsed)) {
+        var migrated = migrateState(parsed);
+        if (!migrated.ok) {
+          alert(
+            migrated.error ||
+              "That file is not a valid portfolio backup."
+          );
+          return;
+        }
+        if (!isValidState(migrated.data)) {
           alert("That file is not a valid portfolio backup.");
           return;
         }
-        var preview = previewImport(parsed, state);
+        var preview = previewImport(migrated.data, state);
         pendingImport = preview;
         fillImportPreviewDialog(preview);
         if (!els.importDialog.open) els.importDialog.showModal();
@@ -2910,6 +3209,32 @@
       if (pendingImport) pendingImport = null;
     });
   }
+  if (els.recoveryExportRaw) {
+    els.recoveryExportRaw.addEventListener("click", exportCorruptRaw);
+  }
+  if (els.recoveryRestore) {
+    els.recoveryRestore.addEventListener("click", restoreLastGood);
+  }
+  if (els.recoveryDismiss) {
+    els.recoveryDismiss.addEventListener("click", dismissCorruptToEmpty);
+  }
+  if (els.tabReload) {
+    els.tabReload.addEventListener("click", function () {
+      window.location.reload();
+    });
+  }
+  if (els.tabKeep) {
+    els.tabKeep.addEventListener("click", keepEditingAfterTabConflict);
+  }
+  if (els.loadDismiss) {
+    els.loadDismiss.addEventListener("click", dismissLoadWarnings);
+  }
+  window.addEventListener("storage", function (event) {
+    if (event.key !== STORAGE_KEY) return;
+    // Another tab wrote (or cleared) the primary document.
+    tabConflict = true;
+    updateStorageBanners();
+  });
   els.assetType.addEventListener("change", function () {
     if (!editingAssetId) {
       els.assetCustom.checked = defaultCustom(els.assetType.value);

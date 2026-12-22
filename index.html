@@ -29,6 +29,46 @@
     </header>
     <p id="price-status" class="muted price-status"></p>
 
+    <div id="storage-recovery-banner" class="notice-banner notice-banner-danger" hidden>
+      <div class="notice-banner-body">
+        <p class="notice-banner-title">Could not load saved portfolios</p>
+        <p id="storage-recovery-message"></p>
+        <p class="muted">
+          Raw bytes were kept. Export them, restore the last-good snapshot, or dismiss to start empty.
+          This is not a successful empty portfolio.
+        </p>
+      </div>
+      <div class="notice-banner-actions">
+        <button type="button" id="btn-recovery-export-raw" class="btn btn-secondary">Export raw</button>
+        <button type="button" id="btn-recovery-restore" class="btn btn-primary">Restore last-good</button>
+        <button type="button" id="btn-recovery-dismiss" class="btn btn-ghost">Dismiss to empty</button>
+      </div>
+    </div>
+
+    <div id="storage-tab-banner" class="notice-banner notice-banner-warn" hidden>
+      <div class="notice-banner-body">
+        <p class="notice-banner-title">Updated in another tab</p>
+        <p class="muted">
+          Portfolios changed in another browser tab. Reload to load that version, or keep editing
+          here (your next save may overwrite the other tab).
+        </p>
+      </div>
+      <div class="notice-banner-actions">
+        <button type="button" id="btn-tab-reload" class="btn btn-primary">Reload</button>
+        <button type="button" id="btn-tab-keep" class="btn btn-secondary">Keep editing</button>
+      </div>
+    </div>
+
+    <div id="storage-load-banner" class="notice-banner notice-banner-warn" hidden>
+      <div class="notice-banner-body">
+        <p class="notice-banner-title">Some orders were dropped on load</p>
+        <p id="storage-load-message"></p>
+      </div>
+      <div class="notice-banner-actions">
+        <button type="button" id="btn-load-dismiss" class="btn btn-secondary">Dismiss</button>
+      </div>
+    </div>
+
     <main>
       <section id="view-overview">
         <div class="summary-bar">

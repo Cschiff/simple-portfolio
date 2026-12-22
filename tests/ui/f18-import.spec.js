@@ -60,7 +60,7 @@ test.describe("F18 import", function () {
     await importJsonFile(page, invalidPath, { preview: false });
     await expect.poll(function () {
       return app.dialogs.alerts.join(" ");
-    }).toMatch(/not a valid portfolio backup/i);
+    }).toMatch(/Unsupported portfolio version 2|not a valid portfolio backup/i);
     await expect(page.locator("#import-dialog")).toBeHidden();
     await expect(page.locator(".card").filter({ hasText: "Current" })).toBeVisible();
 

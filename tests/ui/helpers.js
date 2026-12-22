@@ -3,6 +3,8 @@
 const { test: base, expect } = require("@playwright/test");
 
 const STORAGE_KEY = "finance-portfolios-v1";
+const LAST_GOOD_KEY = "finance-portfolios-v1-last-good";
+const CORRUPT_KEY = "finance-portfolios-v1-corrupt";
 /** Local noon on 2026-04-01 — FIFO / AHP as-of date from the test plan. */
 const FROZEN_CLOCK = new Date(2026, 3, 1, 12, 0, 0);
 
@@ -239,9 +241,14 @@ async function preparePage(page, options) {
   const stubs = await stubBackend(page, opts);
   const dialogs = attachDialogs(page);
   await page.goto("/");
-  await page.evaluate(function (key) {
-    localStorage.removeItem(key);
-  }, STORAGE_KEY);
+  await page.evaluate(
+    function (keys) {
+      keys.forEach(function (key) {
+        localStorage.removeItem(key);
+      });
+    },
+    [STORAGE_KEY, LAST_GOOD_KEY, CORRUPT_KEY]
+  );
   await page.reload();
   await page.clock.setFixedTime(FROZEN_CLOCK);
   await expect(page.getByRole("heading", { name: "Portfolios", exact: true })).toBeVisible();
@@ -449,6 +456,24 @@ async function seedStorage(page, data) {
   );
 }
 
+async function seedLastGood(page, data) {
+  await page.evaluate(
+    function (payload) {
+      localStorage.setItem(payload.key, payload.raw);
+    },
+    {
+      key: LAST_GOOD_KEY,
+      raw: typeof data === "string" ? data : JSON.stringify(data)
+    }
+  );
+}
+
+async function readStorageKey(page, key) {
+  return page.evaluate(function (storageKey) {
+    return localStorage.getItem(storageKey);
+  }, key);
+}
+
 async function indicatorValue(page, root, id) {
   return page.locator(root + ' [data-indicator="' + id + '"] .indicator-value');
 }
@@ -466,6 +491,8 @@ module.exports = {
   test,
   expect,
   STORAGE_KEY,
+  LAST_GOOD_KEY,
+  CORRUPT_KEY,
   FROZEN_CLOCK,
   money,
   signedMoney,
@@ -486,5 +513,7 @@ module.exports = {
   importJsonFile,
   exportState,
   openPortfolio,
-  seedStorage
+  seedStorage,
+  seedLastGood,
+  readStorageKey
 };
