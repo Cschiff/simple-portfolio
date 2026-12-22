@@ -1,32 +1,9 @@
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "finance-portfolios-v1";
-  /** Previous successful primary document — used when primary fails to load (Phase 3). */
-  var LAST_GOOD_KEY = "finance-portfolios-v1-last-good";
-  /** Raw bytes preserved when primary JSON/schema load fails (Phase 3). */
-  var CORRUPT_KEY = "finance-portfolios-v1-corrupt";
-  var DEFAULT_TYPES = ["Cash", "Stocks", "Bonds", "Crypto", "Real Estate", "Other"];
-  var DEFAULT_PLATFORMS = ["Binance", "Nexo", "Interactive Brokers"];
   var RISK_LEVELS = ["Low", "Medium", "High"];
-  /** Floor for client quote abort; backend per-call timeout is 20s (F25 / Phase 1). */
-  var QUOTE_TIMEOUT_FLOOR_MS = 25000;
-  /** Soft cap so a huge Finnhub set cannot hang the UI forever. */
-  var QUOTE_TIMEOUT_CAP_MS = 120000;
-  /** Matches backend FINNHUB_WORKERS — used to size the client abort budget. */
-  var FINNHUB_CONCURRENCY = 3;
-  var BACKEND_PROVIDER_TIMEOUT_MS = 20000;
-  /** @deprecated Prefer quoteFetchTimeoutMs(uniqueFinnhubCount); kept as floor default. */
-  var QUOTE_FETCH_TIMEOUT_MS = QUOTE_TIMEOUT_FLOOR_MS;
-  /**
-   * Client abort for /api/lookup. Backend may make two 20s provider calls
-   * (CoinGecko price + search), so budget is 2 * 20s + 5s.
-   */
-  var LOOKUP_TIMEOUT_MS = BACKEND_PROVIDER_TIMEOUT_MS * 2 + 5000;
   /** Cap concurrent recovery lookups so health recovery does not stampede Finnhub. */
   var REVALIDATE_LOOKUP_CONCURRENCY = 2;
-  /** Total attempts for timeout failures only — hard errors try once (F25). */
-  var QUOTE_MAX_ATTEMPTS = 3;
   /** Coarse same-day check while the page stays open (F28); not frequent polling. */
   var DAILY_REFRESH_CHECK_MS = 60 * 60 * 1000;
   var TYPE_CLASS = {
@@ -137,6 +114,14 @@
   if (!Orders) {
     throw new Error("orders.js must load before app.js");
   }
+  var Storage = window.PortfolioStorage;
+  if (!Storage) {
+    throw new Error("storage.js must load before app.js");
+  }
+  var Quotes = window.PortfolioQuotes;
+  if (!Quotes) {
+    throw new Error("quotes.js must load before app.js");
+  }
   var uid = Orders.uid;
   var localDateString = Orders.localDateString;
   var optionalNumber = Orders.optionalNumber;
@@ -153,6 +138,34 @@
   var isClosedHolding = Orders.isClosedHolding;
   var syncDerivedAssetValue = Orders.syncDerivedAssetValue;
   var isCustomAsset = Orders.isCustomAsset;
+
+  var STORAGE_KEY = Storage.STORAGE_KEY;
+  var LAST_GOOD_KEY = Storage.LAST_GOOD_KEY;
+  var CORRUPT_KEY = Storage.CORRUPT_KEY;
+  var DEFAULT_TYPES = Storage.DEFAULT_TYPES;
+  var DEFAULT_PLATFORMS = Storage.DEFAULT_PLATFORMS;
+  var defaultState = Storage.defaultState;
+  var isValidState = Storage.isValidState;
+  var migrateState = Storage.migrateState;
+  var normalizeState = Storage.normalizeState;
+  var addUniqueLabel = Storage.addUniqueLabel;
+  var mergePlatforms = Storage.mergePlatforms;
+  var mergeAssetTypes = Storage.mergeAssetTypes;
+  var collectImportIssues = Storage.collectImportIssues;
+  var previewImport = Storage.previewImport;
+
+  var QUOTE_FETCH_TIMEOUT_MS = Quotes.QUOTE_FETCH_TIMEOUT_MS;
+  var QUOTE_MAX_ATTEMPTS = Quotes.QUOTE_MAX_ATTEMPTS;
+  var BACKEND_PROVIDER_TIMEOUT_MS = Quotes.BACKEND_PROVIDER_TIMEOUT_MS;
+  /**
+   * Client abort for /api/lookup. Backend may make two 20s provider calls
+   * (CoinGecko price + search), so budget is 2 * 20s + 5s.
+   */
+  var LOOKUP_TIMEOUT_MS = BACKEND_PROVIDER_TIMEOUT_MS * 2 + 5000;
+  var quoteFetchTimeoutMs = Quotes.quoteFetchTimeoutMs;
+  var countUniqueFinnhub = Quotes.countUniqueFinnhub;
+  var isTimeoutError = Quotes.isTimeoutError;
+  var isQuoteTimeout = Quotes.isQuoteTimeout;
 
   var loadedValidStorage = false;
   /** Set when primary localStorage failed parse/validate; raw kept for export (Phase 3). */
@@ -180,220 +193,38 @@
   /** Pending normalized import awaiting Confirm on the preview dialog (Phase 2). */
   var pendingImport = null;
 
-  function defaultState() {
-    return {
-      version: 1,
-      currency: "USD",
-      assetTypes: DEFAULT_TYPES.slice(),
-      platforms: DEFAULT_PLATFORMS.slice(),
-      // F28: optional daily schedule (off by default); last run is local YYYY-MM-DD
-      dailyRefreshEnabled: false,
-      lastDailyRefreshDate: null,
-      portfolios: [],
-      orderResults: emptyOrderResults()
-    };
-  }
-
-  function normalizeDailyRefreshDate(value) {
-    if (typeof value !== "string") return null;
-    return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
-  }
-
-  function isValidState(data) {
-    if (!data || typeof data !== "object") return false;
-    if (data.version !== 1) return false;
-    if (!Array.isArray(data.portfolios)) return false;
-    return data.portfolios.every(function (portfolio) {
-      return (
-        portfolio &&
-        typeof portfolio === "object" &&
-        typeof portfolio.id === "string" &&
-        typeof portfolio.name === "string" &&
-        Array.isArray(portfolio.assets) &&
-        portfolio.assets.every(function (asset) {
-          return (
-            asset &&
-            typeof asset === "object" &&
-            typeof asset.id === "string" &&
-            typeof asset.name === "string" &&
-            typeof asset.type === "string" &&
-            typeof asset.risk === "string" &&
-            typeof asset.value === "number" &&
-            isFinite(asset.value)
-          );
-        })
-      );
-    });
-  }
-
-  /**
-   * Explicit schema path for known document versions. Stays on version 1 unless an
-   * incompatible bump is required. Unknown future versions refuse clearly (Phase 3).
-   */
-  function migrateState(data) {
-    if (!data || typeof data !== "object") {
-      return { ok: false, error: "Portfolio data is not an object.", data: null };
-    }
-    var version = data.version;
-    if (version === 1) {
-      return { ok: true, data: data };
-    }
-    if (typeof version === "number" && isFinite(version) && version > 1) {
-      return {
-        ok: false,
-        error:
-          "Unsupported portfolio version " +
-          version +
-          ". This app supports version 1 only.",
-        data: null
-      };
-    }
-    if (typeof version === "number" && isFinite(version) && version < 1) {
-      return {
-        ok: false,
-        error: "Unsupported portfolio version " + version + ".",
-        data: null
-      };
-    }
-    return {
-      ok: false,
-      error: "Missing or unknown portfolio version. This app supports version 1.",
-      data: null
-    };
-  }
-
-  function normalizeState(data) {
-    var next = defaultState();
-    // F10: USD is the only money base; coerce older imports (EUR/GBP/…) to USD without FX.
-    next.currency = "USD";
-    next.dailyRefreshEnabled = !!data.dailyRefreshEnabled;
-    next.lastDailyRefreshDate = normalizeDailyRefreshDate(data.lastDailyRefreshDate);
-    next.assetTypes = mergeAssetTypes(data.assetTypes, data.portfolios);
-    next.platforms = mergePlatforms(data.platforms, data.portfolios);
-    next.portfolios = data.portfolios.map(function (portfolio) {
-      return {
-        id: portfolio.id,
-        name: portfolio.name,
-        assets: portfolio.assets.map(function (asset) {
-          var nextAsset = {
-            id: asset.id,
-            name: asset.name,
-            platform: typeof asset.platform === "string" ? asset.platform : "",
-            type: asset.type,
-            risk: asset.risk,
-            value: Number(asset.value),
-            priceUrl: typeof asset.priceUrl === "string" ? asset.priceUrl : "",
-            custom: !!asset.custom,
-            provider: typeof asset.provider === "string" ? asset.provider : "",
-            ticker: typeof asset.ticker === "string" ? asset.ticker : "",
-            quantity: optionalNumber(asset.quantity),
-            lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null,
-            // F27: saved while backend was unreachable; re-checked on recovery
-            tickerUnvalidated: !asset.custom && !!asset.tickerUnvalidated,
-            orders: []
-          };
-          // F38: skip migration when orders is already an array (including empty).
-          if (Array.isArray(asset.orders)) {
-            nextAsset.orders = asset.orders
-              .map(function (order) {
-                return normalizeOrder(order, nextAsset);
-              })
-              .filter(Boolean);
-          } else {
-            nextAsset.orders = migrateAssetOrders(asset, nextAsset);
-          }
-          return nextAsset;
-        })
-      };
-    });
-    recomputeOrderResults(next);
-    return next;
-  }
-
-  function enterCorruptRecovery(raw, reason) {
-    storageRecovery = {
-      raw: typeof raw === "string" ? raw : "",
-      reason: reason || "Stored portfolio data could not be loaded."
-    };
-    try {
-      if (storageRecovery.raw) localStorage.setItem(CORRUPT_KEY, storageRecovery.raw);
-    } catch (err) {
-      // Keep in-memory raw even if localStorage refuses the corrupt copy.
-    }
-    loadedValidStorage = false;
-    return defaultState();
-  }
-
   function loadState() {
     storageRecovery = null;
     loadWarnings = null;
     loadedValidStorage = false;
-    try {
-      var raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return defaultState();
-      var parsed;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (parseErr) {
-        return enterCorruptRecovery(raw, "Stored portfolio data is not valid JSON.");
-      }
-      var migrated = migrateState(parsed);
-      if (!migrated.ok) {
-        return enterCorruptRecovery(raw, migrated.error);
-      }
-      if (!isValidState(migrated.data)) {
-        return enterCorruptRecovery(raw, "Stored portfolio data failed validation.");
-      }
-      var issues = collectImportIssues(migrated.data);
-      if (issues.droppedOrders.length) {
-        loadWarnings = { droppedOrders: issues.droppedOrders.slice() };
-      }
-      loadedValidStorage = true;
-      return normalizeState(migrated.data);
-    } catch (err) {
-      return defaultState();
+    var result = Storage.loadFromStorage(window.localStorage);
+    if (result.recovery) {
+      storageRecovery = result.recovery;
+      loadedValidStorage = false;
+      return result.state;
     }
+    loadWarnings = result.loadWarnings;
+    loadedValidStorage = !!result.loadedValid;
+    return result.state;
   }
 
   function saveState() {
-    var oversell = findOversell(state);
-    if (oversell) {
+    var result = Storage.saveToStorage(window.localStorage, state);
+    if (result.reason === "oversell") {
       alert(
         'Cannot save: a sell on "' +
-          oversell +
+          result.oversell +
           '" is larger than the shares bought before that date.'
       );
       return false;
     }
-    recomputeOrderResults(state);
-    var payload = JSON.stringify(state);
-    var previous = null;
-    try {
-      previous = localStorage.getItem(STORAGE_KEY);
-    } catch (readErr) {
-      previous = null;
-    }
-    try {
-      localStorage.setItem(STORAGE_KEY, payload);
-    } catch (writeErr) {
+    if (!result.ok) {
       alert(
         "Could not save portfolios to this browser (storage full or blocked). " +
           "Export a backup now so you do not lose your changes. " +
           "The previously saved document was left intact."
       );
       return false;
-    }
-    if (previous && previous !== payload) {
-      try {
-        localStorage.setItem(LAST_GOOD_KEY, previous);
-      } catch (snapshotErr) {
-        // Primary save succeeded; last-good is best-effort.
-      }
-    }
-    try {
-      localStorage.removeItem(CORRUPT_KEY);
-    } catch (clearErr) {
-      // ignore
     }
     return true;
   }
@@ -1190,56 +1021,6 @@
     });
   }
 
-  /**
-   * Client abort budget from unique Finnhub symbols and concurrency:
-   * max(25s, ceil(uniqueFinnhub / workers) * 20s + 5s), soft-capped at 120s.
-   */
-  function quoteFetchTimeoutMs(uniqueFinnhubCount) {
-    var count = Math.max(0, Number(uniqueFinnhubCount) || 0);
-    var waves = count === 0 ? 1 : Math.ceil(count / FINNHUB_CONCURRENCY);
-    var sized = waves * BACKEND_PROVIDER_TIMEOUT_MS + 5000;
-    return Math.min(QUOTE_TIMEOUT_CAP_MS, Math.max(QUOTE_TIMEOUT_FLOOR_MS, sized));
-  }
-
-  function countUniqueFinnhub(requests) {
-    var seen = {};
-    var n = 0;
-    (requests || []).forEach(function (req) {
-      if (!req || String(req.provider || "").toLowerCase() !== "finnhub") return;
-      var key = String(req.ticker || "")
-        .trim()
-        .toUpperCase();
-      if (!key || seen[key]) return;
-      seen[key] = true;
-      n += 1;
-    });
-    return n;
-  }
-
-  /** Client abort and/or backend-tagged timeout — only these use the 3-attempt path (F25). */
-  function isTimeoutError(err) {
-    if (!err) return false;
-    if (err.name === "AbortError" || err.code === "TIMEOUT") return true;
-    var msg = String(err.message || err).toLowerCase();
-    // HTTP 429 / rate-limit is a hard error — never treat as timeout (F25 / Phase 1).
-    if (
-      msg.indexOf("429") !== -1 ||
-      msg.indexOf("rate limit") !== -1 ||
-      msg.indexOf("rate limited") !== -1 ||
-      msg.indexOf("retry-after") !== -1
-    ) {
-      return false;
-    }
-    return msg.indexOf("timed out") !== -1 || msg.indexOf("timeout") !== -1;
-  }
-
-  function isQuoteTimeout(quote) {
-    if (!quote) return false;
-    if (quote.rateLimited === true) return false;
-    if (quote.timeout === true) return true;
-    return !!(quote.error && isTimeoutError({ message: quote.error }));
-  }
-
   function fetchJsonWithTimeout(url, options, timeoutMs) {
     var controller = new AbortController();
     var ms = timeoutMs || QUOTE_FETCH_TIMEOUT_MS;
@@ -1456,17 +1237,7 @@
     // Mutex: overlapping click/daily shares the in-flight cycle; never starts a second POST.
     if (refreshInFlight) return refreshInFlight;
 
-    var requests = allAssets()
-      .filter(function (asset) {
-        return !asset.custom && asset.provider && asset.ticker;
-      })
-      .map(function (asset) {
-        return {
-          id: asset.id,
-          provider: asset.provider,
-          ticker: asset.ticker
-        };
-      });
+    var requests = Quotes.buildQuoteRequests(allAssets());
     if (!requests.length) {
       setPriceStatus("Add a price source and ticker to an asset first.");
       return Promise.resolve({ skipped: true, reason: "empty" });
@@ -1522,44 +1293,29 @@
         timeoutMs
       )
         .then(function (payload) {
-          var byId = {};
-          (payload.quotes || []).forEach(function (quote) {
-            byId[quote.id] = quote;
-          });
-          var retryRequests = [];
-          pending.forEach(function (req) {
-            var quote = byId[req.id];
-            var asset = assetsById[req.id];
-            if (!quote) {
-              if (attempt < QUOTE_MAX_ATTEMPTS) {
-                retryRequests.push(req);
-              } else if (asset) {
-                applyQuoteToAsset(asset, {
-                  error: "No quote returned.",
-                  currency: "USD"
-                });
-                pushAssetError(asset, null, "No quote returned.");
-              }
-              return;
-            }
-            if (isQuoteTimeout(quote) && attempt < QUOTE_MAX_ATTEMPTS) {
-              retryRequests.push(req);
-              return;
-            }
-            applyQuoteToAsset(asset, quote);
-            if (quote.error) {
-              pushAssetError(asset, quote, quote.error);
+          var split = Quotes.partitionQuoteAttempt(
+            pending,
+            payload.quotes || [],
+            attempt,
+            QUOTE_MAX_ATTEMPTS
+          );
+          split.applied.forEach(function (item) {
+            var asset = item.req ? assetsById[item.req.id] : null;
+            if (item.missing && !asset) return;
+            applyQuoteToAsset(asset, item.quote);
+            if (item.quote && item.quote.error) {
+              pushAssetError(asset, item.missing ? null : item.quote, item.quote.error);
             }
           });
-          if (retryRequests.length) {
-            pending = retryRequests;
+          if (split.retries.length) {
+            pending = split.retries;
             attempt += 1;
             return runAttempt();
           }
           finish();
         })
         .catch(function (err) {
-          if (isTimeoutError(err) && attempt < QUOTE_MAX_ATTEMPTS) {
+          if (Quotes.shouldRetryTimeout(err, attempt, QUOTE_MAX_ATTEMPTS)) {
             attempt += 1;
             return runAttempt();
           }
@@ -1567,7 +1323,7 @@
             formatApiError(err && err.message) ||
             "Could not reach the backend on " + API_BASE + ".";
           if (isTimeoutError(err)) {
-            message = "Request timed out after " + QUOTE_MAX_ATTEMPTS + " attempts.";
+            message = Quotes.quoteTimeoutExhaustedMessage(QUOTE_MAX_ATTEMPTS);
           }
           markAssetsQuoteError(pending, message);
           pending.forEach(function (req) {
@@ -1593,13 +1349,19 @@
 
   /** F28: one scheduled refresh per local day while the page is open (reuses F25). */
   function maybeRunDailyRefresh() {
-    if (!state.dailyRefreshEnabled) return;
-    if (dailyRefreshInFlight) return;
-    if (backendOnline !== true) return;
     var today = localDateString();
-    if (state.lastDailyRefreshDate === today) return;
-    // Do not consume the day if another refresh is already running (Phase 1 mutex).
-    if (refreshInFlight) return;
+    if (
+      !Quotes.canStartDailyRefresh({
+        enabled: !!state.dailyRefreshEnabled,
+        dailyInFlight: dailyRefreshInFlight,
+        backendOnline: backendOnline,
+        lastDailyRefreshDate: state.lastDailyRefreshDate,
+        today: today,
+        refreshInFlight: !!refreshInFlight
+      })
+    ) {
+      return;
+    }
 
     dailyRefreshInFlight = true;
     var cycle = refreshPrices();
@@ -1608,10 +1370,13 @@
       return;
     }
     return cycle
-      .then(function () {
+      .then(function (result) {
         // Commit date only after the attempt cycle settles (success, hard errors, or empty).
-        state.lastDailyRefreshDate = today;
-        saveState();
+        var nextDate = Quotes.dailyRefreshDateAfterCycle(today, result);
+        if (nextDate) {
+          state.lastDailyRefreshDate = nextDate;
+          saveState();
+        }
       })
       .finally(function () {
         dailyRefreshInFlight = false;
@@ -1667,52 +1432,6 @@
     return state.portfolios.reduce(function (list, portfolio) {
       return list.concat(portfolio.assets);
     }, []);
-  }
-
-  function addUniqueLabel(list, seen, name) {
-    name = (name || "").trim();
-    var key = name.toLowerCase();
-    if (!name || seen[key]) return;
-    seen[key] = true;
-    list.push(name);
-  }
-
-  function addUniquePlatform(list, seen, name) {
-    addUniqueLabel(list, seen, name);
-  }
-
-  function mergePlatforms(saved, portfolios) {
-    var list = [];
-    var seen = {};
-    DEFAULT_PLATFORMS.forEach(function (name) {
-      addUniquePlatform(list, seen, name);
-    });
-    (Array.isArray(saved) ? saved : []).forEach(function (name) {
-      addUniquePlatform(list, seen, name);
-    });
-    (Array.isArray(portfolios) ? portfolios : []).forEach(function (portfolio) {
-      (portfolio.assets || []).forEach(function (asset) {
-        addUniquePlatform(list, seen, asset.platform);
-      });
-    });
-    return list;
-  }
-
-  function mergeAssetTypes(saved, portfolios) {
-    var list = [];
-    var seen = {};
-    DEFAULT_TYPES.forEach(function (name) {
-      addUniqueLabel(list, seen, name);
-    });
-    (Array.isArray(saved) ? saved : []).forEach(function (name) {
-      addUniqueLabel(list, seen, name);
-    });
-    (Array.isArray(portfolios) ? portfolios : []).forEach(function (portfolio) {
-      (portfolio.assets || []).forEach(function (asset) {
-        addUniqueLabel(list, seen, asset.type);
-      });
-    });
-    return list;
   }
 
   function allPlatforms() {
@@ -1975,22 +1694,12 @@
       alert("No last-good snapshot is available to restore.");
       return;
     }
-    var parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (parseErr) {
-      alert("The last-good snapshot is not valid JSON.");
+    var restored = Storage.inspectLastGood(raw);
+    if (!restored.ok) {
+      alert(restored.error);
       return;
     }
-    var migrated = migrateState(parsed);
-    if (!migrated.ok || !isValidState(migrated.data)) {
-      alert(
-        (migrated && migrated.error) ||
-          "The last-good snapshot failed validation and cannot be restored."
-      );
-      return;
-    }
-    state = normalizeState(migrated.data);
+    state = restored.state;
     storageRecovery = null;
     loadWarnings = null;
     selectedPortfolioId = null;
@@ -2785,230 +2494,6 @@
       JSON.stringify(state, null, 2),
       "application/json"
     );
-  }
-
-  /** Why normalizeOrder would drop this row — used by import preview. */
-  function orderDropReason(order) {
-    if (!order || typeof order !== "object") return "not an object";
-    if (order.side !== "buy" && order.side !== "sell") return "invalid side";
-    var quantity = Number(order.quantity);
-    if (!isFinite(quantity) || quantity <= 0) return "invalid quantity";
-    var price = Number(order.price);
-    if (!isFinite(price) || price < 0) return "invalid price";
-    if (!isOrderDate(order.date)) return "invalid date";
-    return "invalid order";
-  }
-
-  function indexById(items) {
-    var map = {};
-    (items || []).forEach(function (item) {
-      if (item && typeof item.id === "string") map[item.id] = item;
-    });
-    return map;
-  }
-
-  function countOrders(portfolios) {
-    var total = 0;
-    (portfolios || []).forEach(function (portfolio) {
-      (portfolio.assets || []).forEach(function (asset) {
-        if (Array.isArray(asset.orders)) total += asset.orders.length;
-      });
-    });
-    return total;
-  }
-
-  /** Collect silent drops / validation issues from the raw backup before replace. */
-  function collectImportIssues(raw) {
-    var droppedOrders = [];
-    var badQuotes = [];
-    var duplicatePortfolioIds = [];
-    var duplicateAssetIds = [];
-    var seenPortfolios = {};
-    var seenAssets = {};
-
-    (raw.portfolios || []).forEach(function (portfolio) {
-      if (!portfolio || typeof portfolio !== "object") return;
-      var portfolioId = typeof portfolio.id === "string" ? portfolio.id : "";
-      var portfolioName = typeof portfolio.name === "string" ? portfolio.name : portfolioId || "portfolio";
-      if (portfolioId) {
-        if (seenPortfolios[portfolioId]) duplicatePortfolioIds.push(portfolioId);
-        else seenPortfolios[portfolioId] = true;
-      }
-
-      (portfolio.assets || []).forEach(function (asset) {
-        if (!asset || typeof asset !== "object") return;
-        var assetId = typeof asset.id === "string" ? asset.id : "";
-        var assetName = typeof asset.name === "string" ? asset.name : assetId || "asset";
-        if (assetId) {
-          if (seenAssets[assetId]) duplicateAssetIds.push(assetId);
-          else seenAssets[assetId] = true;
-        }
-
-        if (asset.lastQuote && typeof asset.lastQuote === "object") {
-          var quotePrice = Number(asset.lastQuote.price);
-          if (!isFinite(quotePrice)) {
-            badQuotes.push({
-              portfolioId: portfolioId,
-              portfolioName: portfolioName,
-              assetId: assetId,
-              assetName: assetName,
-              detail: "lastQuote.price is not a finite number"
-            });
-          }
-        }
-
-        if (!Array.isArray(asset.orders)) return;
-        asset.orders.forEach(function (order, index) {
-          if (normalizeOrder(order, asset)) return;
-          droppedOrders.push({
-            portfolioId: portfolioId,
-            portfolioName: portfolioName,
-            assetId: assetId,
-            assetName: assetName,
-            index: index,
-            orderId: order && typeof order.id === "string" ? order.id : "",
-            side: order && typeof order.side === "string" ? order.side : "",
-            date: order && typeof order.date === "string" ? order.date : "",
-            reason: orderDropReason(order)
-          });
-        });
-      });
-    });
-
-    return {
-      droppedOrders: droppedOrders,
-      badQuotes: badQuotes,
-      duplicatePortfolioIds: uniqueStrings(duplicatePortfolioIds),
-      duplicateAssetIds: uniqueStrings(duplicateAssetIds)
-    };
-  }
-
-  function uniqueStrings(values) {
-    var seen = {};
-    var out = [];
-    (values || []).forEach(function (value) {
-      if (!value || seen[value]) return;
-      seen[value] = true;
-      out.push(value);
-    });
-    return out;
-  }
-
-  /** Human-readable portfolio/asset/order deltas between current state and normalized import. */
-  function diffStates(current, next) {
-    var currentPortfolios = indexById(current.portfolios);
-    var nextPortfolios = indexById(next.portfolios);
-    var portfoliosAdded = [];
-    var portfoliosRemoved = [];
-    var portfoliosRenamed = [];
-    var assetsAdded = [];
-    var assetsRemoved = [];
-    var assetsRenamed = [];
-
-    Object.keys(nextPortfolios).forEach(function (id) {
-      var incoming = nextPortfolios[id];
-      var existing = currentPortfolios[id];
-      if (!existing) {
-        portfoliosAdded.push({ id: id, name: incoming.name });
-        return;
-      }
-      if (existing.name !== incoming.name) {
-        portfoliosRenamed.push({ id: id, from: existing.name, to: incoming.name });
-      }
-    });
-    Object.keys(currentPortfolios).forEach(function (id) {
-      if (!nextPortfolios[id]) {
-        portfoliosRemoved.push({ id: id, name: currentPortfolios[id].name });
-      }
-    });
-
-    var currentAssets = {};
-    var nextAssets = {};
-    (current.portfolios || []).forEach(function (portfolio) {
-      (portfolio.assets || []).forEach(function (asset) {
-        currentAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
-      });
-    });
-    (next.portfolios || []).forEach(function (portfolio) {
-      (portfolio.assets || []).forEach(function (asset) {
-        nextAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
-      });
-    });
-
-    Object.keys(nextAssets).forEach(function (id) {
-      var incoming = nextAssets[id];
-      var existing = currentAssets[id];
-      if (!existing) {
-        assetsAdded.push({
-          id: id,
-          name: incoming.asset.name,
-          portfolioName: incoming.portfolioName
-        });
-        return;
-      }
-      if (existing.asset.name !== incoming.asset.name) {
-        assetsRenamed.push({
-          id: id,
-          from: existing.asset.name,
-          to: incoming.asset.name,
-          portfolioName: incoming.portfolioName
-        });
-      }
-    });
-    Object.keys(currentAssets).forEach(function (id) {
-      if (!nextAssets[id]) {
-        assetsRemoved.push({
-          id: id,
-          name: currentAssets[id].asset.name,
-          portfolioName: currentAssets[id].portfolioName
-        });
-      }
-    });
-
-    var ordersBefore = countOrders(current.portfolios);
-    var ordersAfter = countOrders(next.portfolios);
-
-    return {
-      portfoliosAdded: portfoliosAdded,
-      portfoliosRemoved: portfoliosRemoved,
-      portfoliosRenamed: portfoliosRenamed,
-      assetsAdded: assetsAdded,
-      assetsRemoved: assetsRemoved,
-      assetsRenamed: assetsRenamed,
-      ordersBefore: ordersBefore,
-      ordersAfter: ordersAfter,
-      orderDelta: ordersAfter - ordersBefore,
-      portfolioCountBefore: (current.portfolios || []).length,
-      portfolioCountAfter: (next.portfolios || []).length,
-      assetCountBefore: Object.keys(currentAssets).length,
-      assetCountAfter: Object.keys(nextAssets).length
-    };
-  }
-
-  function previewImport(parsed, currentState) {
-    var issues = collectImportIssues(parsed);
-    var next = normalizeState(parsed);
-    var oversell = findOversell(next);
-    var diff = diffStates(currentState, next);
-    var rawCurrency = typeof parsed.currency === "string" ? parsed.currency : "";
-    var currencyCoerced = !!rawCurrency && rawCurrency !== "USD";
-    var warningCount =
-      issues.droppedOrders.length +
-      issues.badQuotes.length +
-      issues.duplicatePortfolioIds.length +
-      issues.duplicateAssetIds.length +
-      (currencyCoerced ? 1 : 0);
-
-    return {
-      next: next,
-      diff: diff,
-      issues: issues,
-      oversell: oversell || null,
-      currencyCoerced: currencyCoerced,
-      rawCurrency: rawCurrency || "USD",
-      blocked: !!oversell,
-      hasWarnings: warningCount > 0
-    };
   }
 
   function escapeHtml(value) {
