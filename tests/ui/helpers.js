@@ -107,6 +107,12 @@ async function stubBackend(page, options) {
       body = {};
     }
     const mode = (stub.quotes && stub.quotes.mode) || "ok";
+    const delayMs = Number((stub.quotes && stub.quotes.delayMs) || 0);
+    if (delayMs > 0) {
+      await new Promise(function (resolve) {
+        setTimeout(resolve, delayMs);
+      });
+    }
     const quotes = (body.quotes || []).map(function (item) {
       const ticker = String(item.ticker || "");
       const key = ticker.toLowerCase();
@@ -121,6 +127,28 @@ async function stubBackend(page, options) {
           cached: false,
           error: (stub.quotes && stub.quotes.error) || "Provider request timed out",
           timeout: true
+        };
+      }
+      if (mode === "rateLimited" || mode === "429") {
+        const retryAfter =
+          (stub.quotes && stub.quotes.retryAfter) != null
+            ? String(stub.quotes.retryAfter)
+            : "12";
+        const errText =
+          (stub.quotes && stub.quotes.error) ||
+          "HTTP 429: rate limited (Retry-After: " + retryAfter + ")";
+        return {
+          id: item.id,
+          provider: item.provider,
+          ticker: ticker,
+          price: null,
+          currency: "USD",
+          asOf: "2026-04-01",
+          cached: false,
+          error: errText,
+          timeout: false,
+          rateLimited: true,
+          retryAfter: retryAfter
         };
       }
       if (mode === "error") {

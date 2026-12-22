@@ -7,6 +7,7 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +15,15 @@ from pathlib import Path
 
 class ProviderTimeoutError(RuntimeError):
     """Provider request timed out — client may retry (F25)."""
+
+
+class ProviderRateLimitError(RuntimeError):
+    """HTTP 429 from a quote/lookup provider — hard error; do not retry (F25)."""
+
+    def __init__(self, message: str, retry_after: str | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT.parent
@@ -24,6 +34,8 @@ FINNHUB_URL = "https://finnhub.io/api/v1/quote"
 FINNHUB_SEARCH_URL = "https://finnhub.io/api/v1/search"
 HOST = "127.0.0.1"
 PORT = 8000
+# Max concurrent Finnhub /quote calls per POST /api/quotes (Phase 1).
+FINNHUB_WORKERS = 3
 
 
 def load_env(path: Path) -> None:
@@ -166,6 +178,14 @@ def http_get_json(url: str, headers: dict | None = None) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 429:
+            retry_after = None
+            if exc.headers:
+                retry_after = exc.headers.get("Retry-After") or exc.headers.get("retry-after")
+            message = f"HTTP 429: {detail[:200]}" if detail.strip() else "HTTP 429: rate limited"
+            if retry_after:
+                message = f"{message} (Retry-After: {retry_after})"
+            raise ProviderRateLimitError(message, retry_after=retry_after) from exc
         raise RuntimeError(f"HTTP {exc.code}: {detail[:200]}") from exc
     except urllib.error.URLError as exc:
         if is_timeout_exception(exc):
@@ -340,37 +360,81 @@ def apply_quote_failure(result: dict, exc: Exception) -> None:
         result["error"] = f"{exc} Using last stored price."
     else:
         result["error"] = str(exc)
+    if isinstance(exc, ProviderRateLimitError):
+        result["timeout"] = False
+        result["rateLimited"] = True
+        if exc.retry_after:
+            result["retryAfter"] = exc.retry_after
+        return
     if isinstance(exc, ProviderTimeoutError) or is_timeout_exception(exc):
         result["timeout"] = True
+
+
+def _fetch_finnhub_unique(tickers: list[str]) -> dict[str, tuple[dict | None, Exception | None]]:
+    """Fetch each unique Finnhub symbol once with a small worker pool."""
+    outcomes: dict[str, tuple[dict | None, Exception | None]] = {}
+    if not tickers:
+        return outcomes
+
+    def _one(symbol: str) -> tuple[str, dict | None, Exception | None]:
+        try:
+            return symbol, fetch_finnhub(symbol), None
+        except Exception as exc:  # noqa: BLE001 — classified per ticker below
+            return symbol, None, exc
+
+    workers = min(FINNHUB_WORKERS, len(tickers))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_one, ticker) for ticker in tickers]
+        for future in as_completed(futures):
+            symbol, quote, exc = future.result()
+            outcomes[symbol] = (quote, exc)
+    return outcomes
 
 
 def handle_quotes(body: dict) -> dict:
     currency = (body.get("currency") or "USD").upper()
     items = body.get("quotes") or []
-    gecko_ids = [
-        normalize_ticker("coingecko", item.get("ticker", ""))
-        for item in items
-        if item.get("provider") == "coingecko" and str(item.get("ticker", "")).strip()
-    ]
+
+    prepared = []
+    gecko_ids: list[str] = []
+    finnhub_tickers: list[str] = []
+    for item in items:
+        provider = str(item.get("provider") or "").strip().lower()
+        ticker = normalize_ticker(provider, str(item.get("ticker") or ""))
+        prepared.append((item.get("id"), provider, ticker))
+        if not ticker or provider not in {"coingecko", "finnhub"}:
+            continue
+        if provider == "coingecko":
+            gecko_ids.append(ticker)
+        else:
+            finnhub_tickers.append(ticker)
+
     gecko_prices = {}
     gecko_error = None
     gecko_timeout = False
+    gecko_rate_limit_exc: ProviderRateLimitError | None = None
     if gecko_ids:
         try:
+            # One batched simple/price for all CoinGecko ids (deduped inside fetch).
             gecko_prices = fetch_coingecko(gecko_ids, currency)
         except ProviderTimeoutError as exc:
             gecko_error = str(exc)
             gecko_timeout = True
+        except ProviderRateLimitError as exc:
+            gecko_error = str(exc)
+            gecko_rate_limit_exc = exc
         except RuntimeError as exc:
             gecko_error = str(exc)
             gecko_timeout = is_timeout_exception(exc)
 
+    unique_finnhub = sorted(set(finnhub_tickers))
+    finnhub_outcomes = _fetch_finnhub_unique(unique_finnhub)
+    stored_keys: set[tuple[str, str]] = set()
+
     results = []
-    for item in items:
-        provider = str(item.get("provider") or "").strip().lower()
-        ticker = normalize_ticker(provider, str(item.get("ticker") or ""))
+    for asset_id, provider, ticker in prepared:
         result = {
-            "id": item.get("id"),
+            "id": asset_id,
             "provider": provider,
             "ticker": ticker,
             "price": None,
@@ -389,15 +453,27 @@ def handle_quotes(body: dict) -> dict:
                 if gecko_error:
                     if gecko_timeout:
                         raise ProviderTimeoutError(gecko_error)
+                    if gecko_rate_limit_exc is not None:
+                        raise gecko_rate_limit_exc
                     raise RuntimeError(gecko_error)
                 quote = gecko_prices.get(ticker)
                 if not quote:
                     raise RuntimeError(f"No CoinGecko price for {ticker}")
                 result.update(quote)
             else:
-                result.update(fetch_finnhub(ticker))
-            store_price(provider, ticker, result["price"], result["currency"])
+                quote, exc = finnhub_outcomes.get(ticker, (None, RuntimeError(f"No Finnhub price for {ticker}")))
+                if exc is not None:
+                    raise exc
+                if not quote:
+                    raise RuntimeError(f"No Finnhub price for {ticker}")
+                result.update(quote)
+            key = (provider, ticker)
+            if key not in stored_keys:
+                store_price(provider, ticker, result["price"], result["currency"])
+                stored_keys.add(key)
         except ProviderTimeoutError as exc:
+            apply_quote_failure(result, exc)
+        except ProviderRateLimitError as exc:
             apply_quote_failure(result, exc)
         except RuntimeError as exc:
             apply_quote_failure(result, exc)

@@ -103,5 +103,39 @@ test.describe("F25 refresh retries", function () {
     });
     expect(custom.custom).toBe(true);
     expect(custom.value).toBe(500000);
+
+    // HTTP 429 is a hard error: one attempt, Retry-After surfaced, no timeout retries.
+    app.setQuotes({
+      mode: "rateLimited",
+      retryAfter: "30",
+      error: "HTTP 429: rate limited (Retry-After: 30)"
+    });
+    const postsBefore429 = app.quotePosts.length;
+    await page.locator("#btn-refresh-prices").click();
+    await expect(page.locator("#price-status")).toContainText("Retry-After: 30");
+    expect(app.quotePosts).toHaveLength(postsBefore429 + 1);
+    await page.waitForTimeout(400);
+    expect(app.quotePosts).toHaveLength(postsBefore429 + 1);
+  });
+
+  test("refresh mutex ignores a second click while a quote POST is in flight", async function ({
+    page,
+    app
+  }) {
+    await createPortfolio(page, "Mutex");
+    await addAsset(page, {
+      name: "ABC",
+      type: "Stocks",
+      custom: false,
+      provider: "finnhub",
+      ticker: "ABC",
+      value: 0
+    });
+
+    app.setQuotes({ mode: "ok", delayMs: 800 });
+    await page.locator("#btn-refresh-prices").click();
+    await page.locator("#btn-refresh-prices").click();
+    await expect(page.locator("#price-status")).toContainText("Prices updated");
+    expect(app.quotePosts).toHaveLength(1);
   });
 });
