@@ -162,6 +162,55 @@ dialog input:disabled {
   color: var(--high);
 }
 
+.notice-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px 20px;
+  max-width: 1240px;
+  margin: 0 auto 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.notice-banner[hidden] {
+  display: none;
+}
+
+.notice-banner-danger {
+  border-color: #f0b4b4;
+  background: var(--danger-bg);
+}
+
+.notice-banner-warn {
+  border-color: #f0d78c;
+  background: var(--medium-bg);
+}
+
+.notice-banner-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.notice-banner-body {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.notice-banner-body p + p {
+  margin-top: 4px;
+}
+
+.notice-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
 .quote-error {
   color: var(--high);
   font-size: 0.75rem;
