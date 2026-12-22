@@ -1374,6 +1374,36 @@
       });
   }
 
+  function quoteDatePart(asOf) {
+    var match = String(asOf || "").trim().match(/^(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : "";
+  }
+
+  function utcDateString(date) {
+    var d = date || new Date();
+    var month = d.getUTCMonth() + 1;
+    var day = d.getUTCDate();
+    return (
+      d.getUTCFullYear() +
+      "-" +
+      (month < 10 ? "0" : "") +
+      month +
+      "-" +
+      (day < 10 ? "0" : "") +
+      day
+    );
+  }
+
+  function quoteAgeLabel(lastQuote) {
+    if (!lastQuote) return "";
+    var asOfDate = quoteDatePart(lastQuote.asOf);
+    if (!asOfDate) return "";
+    if (lastQuote.cached || asOfDate !== utcDateString()) {
+      return "as of " + asOfDate;
+    }
+    return "";
+  }
+
   function applyQuoteToAsset(asset, quote) {
     if (!asset || !quote) return;
     if (typeof quote.price === "number") {
@@ -1388,14 +1418,13 @@
       return;
     }
     if (quote.error) {
+      var previous = asset.lastQuote;
+      var keepPrice = previous && typeof previous.price === "number";
       asset.lastQuote = {
-        price:
-          asset.lastQuote && typeof asset.lastQuote.price === "number"
-            ? asset.lastQuote.price
-            : null,
-        currency: quote.currency,
-        asOf: quote.asOf,
-        cached: !!quote.cached,
+        price: keepPrice ? previous.price : null,
+        currency: keepPrice ? previous.currency || quote.currency : quote.currency,
+        asOf: keepPrice ? previous.asOf || quote.asOf : quote.asOf,
+        cached: keepPrice ? !!previous.cached : !!quote.cached,
         error: quote.error
       };
     }
@@ -2176,6 +2205,11 @@
           (asset.lastQuote && typeof asset.lastQuote.price === "number"
             ? money(asset.lastQuote.price)
             : "—") +
+          (quoteAgeLabel(asset.lastQuote)
+            ? '<div class="quote-asof">' +
+              escapeHtml(quoteAgeLabel(asset.lastQuote)) +
+              "</div>"
+            : "") +
           (asset.lastQuote && asset.lastQuote.error
             ? '<div class="quote-error">' +
               escapeHtml(formatApiError(asset.lastQuote.error)) +

@@ -8,7 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -36,6 +36,8 @@ HOST = "127.0.0.1"
 PORT = 8000
 # Max concurrent Finnhub /quote calls per POST /api/quotes (Phase 1).
 FINNHUB_WORKERS = 3
+# Reuse SQLite fallback prices only when the stored UTC date is within this many days.
+MAX_CACHE_AGE_DAYS = 7
 
 
 def load_env(path: Path) -> None:
@@ -141,7 +143,24 @@ def store_price(provider: str, ticker: str, price: float, currency: str) -> None
         conn.commit()
 
 
-def latest_stored(provider: str, ticker: str) -> dict | None:
+def stored_quote_age_days(as_of: str) -> int | None:
+    """Calendar-day age of a stored YYYY-MM-DD quote versus UTC today."""
+    text = str(as_of or "").strip()[:10]
+    try:
+        stored = date.fromisoformat(text)
+    except ValueError:
+        return None
+    return (datetime.now(timezone.utc).date() - stored).days
+
+
+def cache_reusable(as_of: str, max_age_days: int = MAX_CACHE_AGE_DAYS) -> bool:
+    age = stored_quote_age_days(as_of)
+    return age is not None and age <= max_age_days
+
+
+def latest_stored(
+    provider: str, ticker: str, max_age_days: int | None = None
+) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             """
@@ -155,7 +174,15 @@ def latest_stored(provider: str, ticker: str) -> dict | None:
         ).fetchone()
     if not row:
         return None
-    return {"price": row["price"], "currency": row["currency"], "asOf": row["date"], "cached": True}
+    payload = {
+        "price": row["price"],
+        "currency": row["currency"],
+        "asOf": row["date"],
+        "cached": True,
+    }
+    if max_age_days is not None and not cache_reusable(payload["asOf"], max_age_days):
+        return None
+    return payload
 
 
 def is_timeout_exception(exc: BaseException) -> bool:
@@ -384,9 +411,15 @@ def handle_lookup(query: dict[str, list[str]]) -> dict:
 
 def apply_quote_failure(result: dict, exc: Exception) -> None:
     stored = latest_stored(result["provider"], result["ticker"])
-    if stored:
+    if stored and cache_reusable(stored["asOf"]):
         result.update(stored)
         result["error"] = f"{exc} Using last stored price."
+    elif stored:
+        as_of = stored.get("asOf") or "unknown date"
+        result["error"] = (
+            f"{exc} Last stored price is older than {MAX_CACHE_AGE_DAYS} days "
+            f"(as of {as_of})."
+        )
     else:
         result["error"] = str(exc)
     if isinstance(exc, ProviderRateLimitError):

@@ -196,27 +196,29 @@ async function stubBackend(page, options) {
           ticker: ticker,
           price: null,
           currency: "USD",
-          asOf: "2026-04-01",
-          cached: false,
+          asOf: (stub.quotes && stub.quotes.asOf) || "2026-04-01",
+          cached: !!(stub.quotes && stub.quotes.cached),
           error: (stub.quotes && stub.quotes.error) || "No price for " + ticker,
           timeout: false
         };
       }
       const price =
-        quotesByTicker[ticker] != null
-          ? quotesByTicker[ticker]
-          : quotesByTicker[key] != null
-            ? quotesByTicker[key]
-            : 130;
+        stub.quotes && stub.quotes.price != null
+          ? stub.quotes.price
+          : quotesByTicker[ticker] != null
+            ? quotesByTicker[ticker]
+            : quotesByTicker[key] != null
+              ? quotesByTicker[key]
+              : 130;
       return {
         id: item.id,
         provider: item.provider,
         ticker: ticker,
         price: price,
         currency: "USD",
-        asOf: "2026-04-01",
-        cached: false,
-        error: null,
+        asOf: (stub.quotes && stub.quotes.asOf) || "2026-04-01",
+        cached: !!(stub.quotes && stub.quotes.cached),
+        error: (stub.quotes && stub.quotes.error) || null,
         timeout: false
       };
     });
