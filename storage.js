@@ -150,6 +150,69 @@
     return list;
   }
 
+  /** Keep lastQuote only when price is a finite number. Do not coerce numeric strings. */
+  function normalizeLastQuote(quote) {
+    if (!quote || typeof quote !== "object") return null;
+    if (typeof quote.price !== "number" || !isFinite(quote.price)) return null;
+    return quote;
+  }
+
+  function mintUniqueId(seen) {
+    var id = Orders.uid();
+    var guard = 0;
+    while (!id || seen[id]) {
+      id = Orders.uid();
+      guard += 1;
+      if (guard > 50) {
+        id = "id-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+      }
+    }
+    seen[id] = true;
+    return id;
+  }
+
+  /**
+   * Keep the first portfolio/asset id and remint later duplicates so FIFO results
+   * and History/Edit/Delete cannot last-write-wins on a collided backup.
+   */
+  function remintDuplicateIds(portfolios) {
+    var seenPortfolios = {};
+    var seenAssets = {};
+    (portfolios || []).forEach(function (portfolio) {
+      if (portfolio && typeof portfolio.id === "string" && portfolio.id) {
+        seenPortfolios[portfolio.id] = true;
+      }
+      ((portfolio && portfolio.assets) || []).forEach(function (asset) {
+        if (asset && typeof asset.id === "string" && asset.id) {
+          seenAssets[asset.id] = true;
+        }
+      });
+    });
+
+    var keptPortfolios = {};
+    var keptAssets = {};
+    (portfolios || []).forEach(function (portfolio) {
+      if (!portfolio) return;
+      var portfolioId = typeof portfolio.id === "string" ? portfolio.id : "";
+      if (portfolioId && !keptPortfolios[portfolioId]) {
+        keptPortfolios[portfolioId] = true;
+      } else {
+        portfolio.id = mintUniqueId(seenPortfolios);
+        keptPortfolios[portfolio.id] = true;
+      }
+      (portfolio.assets || []).forEach(function (asset) {
+        if (!asset) return;
+        var assetId = typeof asset.id === "string" ? asset.id : "";
+        if (assetId && !keptAssets[assetId]) {
+          keptAssets[assetId] = true;
+        } else {
+          asset.id = mintUniqueId(seenAssets);
+          keptAssets[asset.id] = true;
+        }
+      });
+    });
+  }
+
   function normalizeState(data) {
     var next = defaultState();
     // F10: USD is the only money base; coerce older imports (EUR/GBP/…) to USD without FX.
@@ -175,7 +238,7 @@
             provider: typeof asset.provider === "string" ? asset.provider : "",
             ticker: typeof asset.ticker === "string" ? asset.ticker : "",
             quantity: Orders.optionalNumber(asset.quantity),
-            lastQuote: asset.lastQuote && typeof asset.lastQuote === "object" ? asset.lastQuote : null,
+            lastQuote: normalizeLastQuote(asset.lastQuote),
             // F27: saved while backend was unreachable; re-checked on recovery
             tickerUnvalidated: !asset.custom && !!asset.tickerUnvalidated,
             orders: []
@@ -194,6 +257,7 @@
         })
       };
     });
+    remintDuplicateIds(next.portfolios);
     Orders.recomputeOrderResults(next);
     return next;
   }
@@ -207,6 +271,8 @@
     var price = Number(order.price);
     if (!isFinite(price) || price < 0) return "invalid price";
     if (!Orders.isOrderDate(order.date)) return "invalid date";
+    var fees = order.fees == null || order.fees === "" ? 0 : Number(order.fees);
+    if (!isFinite(fees) || fees < 0) return "invalid fees";
     return "invalid order";
   }
 
@@ -224,6 +290,14 @@
       (portfolio.assets || []).forEach(function (asset) {
         if (Array.isArray(asset.orders)) total += asset.orders.length;
       });
+    });
+    return total;
+  }
+
+  function countAssets(portfolios) {
+    var total = 0;
+    (portfolios || []).forEach(function (portfolio) {
+      total += ((portfolio && portfolio.assets) || []).length;
     });
     return total;
   }
@@ -267,8 +341,8 @@
         }
 
         if (asset.lastQuote && typeof asset.lastQuote === "object") {
-          var quotePrice = Number(asset.lastQuote.price);
-          if (!isFinite(quotePrice)) {
+          var quotePrice = asset.lastQuote.price;
+          if (typeof quotePrice !== "number" || !isFinite(quotePrice)) {
             badQuotes.push({
               portfolioId: portfolioId,
               portfolioName: portfolioName,
@@ -333,47 +407,59 @@
       }
     });
 
-    var currentAssets = {};
-    var nextAssets = {};
+    // Walk every asset row. Indexing by id would collapse duplicate ids into one.
+    var currentAssetsById = {};
+    var nextAssetsById = {};
     ((current && current.portfolios) || []).forEach(function (portfolio) {
       (portfolio.assets || []).forEach(function (asset) {
-        currentAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
+        if (!asset || typeof asset.id !== "string") return;
+        if (!currentAssetsById[asset.id]) currentAssetsById[asset.id] = [];
+        currentAssetsById[asset.id].push({ asset: asset, portfolioName: portfolio.name });
       });
     });
     ((next && next.portfolios) || []).forEach(function (portfolio) {
       (portfolio.assets || []).forEach(function (asset) {
-        nextAssets[asset.id] = { asset: asset, portfolioName: portfolio.name };
+        if (!asset || typeof asset.id !== "string") return;
+        if (!nextAssetsById[asset.id]) nextAssetsById[asset.id] = [];
+        nextAssetsById[asset.id].push({ asset: asset, portfolioName: portfolio.name });
       });
     });
 
-    Object.keys(nextAssets).forEach(function (id) {
-      var incoming = nextAssets[id];
-      var existing = currentAssets[id];
-      if (!existing) {
-        assetsAdded.push({
-          id: id,
-          name: incoming.asset.name,
-          portfolioName: incoming.portfolioName
-        });
-        return;
-      }
-      if (existing.asset.name !== incoming.asset.name) {
-        assetsRenamed.push({
-          id: id,
-          from: existing.asset.name,
-          to: incoming.asset.name,
-          portfolioName: incoming.portfolioName
-        });
-      }
+    Object.keys(nextAssetsById).forEach(function (id) {
+      var incomingRows = nextAssetsById[id];
+      var existingRows = currentAssetsById[id] || [];
+      incomingRows.forEach(function (incoming, index) {
+        var existing = existingRows[index];
+        if (!existing) {
+          assetsAdded.push({
+            id: id,
+            name: incoming.asset.name,
+            portfolioName: incoming.portfolioName
+          });
+          return;
+        }
+        if (existing.asset.name !== incoming.asset.name) {
+          assetsRenamed.push({
+            id: id,
+            from: existing.asset.name,
+            to: incoming.asset.name,
+            portfolioName: incoming.portfolioName
+          });
+        }
+      });
     });
-    Object.keys(currentAssets).forEach(function (id) {
-      if (!nextAssets[id]) {
-        assetsRemoved.push({
-          id: id,
-          name: currentAssets[id].asset.name,
-          portfolioName: currentAssets[id].portfolioName
-        });
-      }
+    Object.keys(currentAssetsById).forEach(function (id) {
+      var existingRows = currentAssetsById[id];
+      var incomingRows = nextAssetsById[id] || [];
+      existingRows.forEach(function (existing, index) {
+        if (!incomingRows[index]) {
+          assetsRemoved.push({
+            id: id,
+            name: existing.asset.name,
+            portfolioName: existing.portfolioName
+          });
+        }
+      });
     });
 
     var ordersBefore = countOrders(current && current.portfolios);
@@ -391,8 +477,8 @@
       orderDelta: ordersAfter - ordersBefore,
       portfolioCountBefore: ((current && current.portfolios) || []).length,
       portfolioCountAfter: ((next && next.portfolios) || []).length,
-      assetCountBefore: Object.keys(currentAssets).length,
-      assetCountAfter: Object.keys(nextAssets).length
+      assetCountBefore: countAssets(current && current.portfolios),
+      assetCountAfter: countAssets(next && next.portfolios)
     };
   }
 
@@ -445,15 +531,51 @@
     };
   }
 
-  /** Dropped orders or a legacy quantity/entryPrice migrate are real content cleanup. */
+  function documentHasDuplicateIds(parsed) {
+    var seenPortfolios = {};
+    var seenAssets = {};
+    var duplicate = false;
+    ((parsed && parsed.portfolios) || []).forEach(function (portfolio) {
+      if (!portfolio || typeof portfolio !== "object") return;
+      var portfolioId = typeof portfolio.id === "string" ? portfolio.id : "";
+      if (portfolioId) {
+        if (seenPortfolios[portfolioId]) duplicate = true;
+        else seenPortfolios[portfolioId] = true;
+      }
+      (portfolio.assets || []).forEach(function (asset) {
+        if (!asset || typeof asset !== "object") return;
+        var assetId = typeof asset.id === "string" ? asset.id : "";
+        if (!assetId) return;
+        if (seenAssets[assetId]) duplicate = true;
+        else seenAssets[assetId] = true;
+      });
+    });
+    return duplicate;
+  }
+
+  function lastQuoteNeedsDrop(quote) {
+    return !!(
+      quote &&
+      typeof quote === "object" &&
+      (typeof quote.price !== "number" || !isFinite(quote.price))
+    );
+  }
+
+  /**
+   * Dropped orders, a legacy quantity/entryPrice migrate, reminted ids, or a
+   * dropped lastQuote are real content cleanup and may be written once on load.
+   */
   function loadCleanedDocument(parsed, issues) {
     if (issues && issues.droppedOrders && issues.droppedOrders.length) return true;
+    if (issues && issues.badQuotes && issues.badQuotes.length) return true;
+    if (documentHasDuplicateIds(parsed)) return true;
     var cleaned = false;
     ((parsed && parsed.portfolios) || []).forEach(function (portfolio) {
       ((portfolio && portfolio.assets) || []).forEach(function (asset) {
         if (asset && typeof asset === "object" && !Array.isArray(asset.orders)) {
           cleaned = true;
         }
+        if (asset && lastQuoteNeedsDrop(asset.lastQuote)) cleaned = true;
       });
     });
     return cleaned;
@@ -629,6 +751,7 @@
     orderDropReason: orderDropReason,
     indexById: indexById,
     countOrders: countOrders,
+    countAssets: countAssets,
     uniqueStrings: uniqueStrings,
     collectImportIssues: collectImportIssues,
     diffStates: diffStates,

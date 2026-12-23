@@ -58,8 +58,26 @@
     };
   }
 
+  function isLeapYear(year) {
+    return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  }
+
+  function daysInMonth(year, month) {
+    if (month === 2) return isLeapYear(year) ? 29 : 28;
+    if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+    return 31;
+  }
+
+  /** Real calendar day in YYYY-MM-DD, including leap years. */
   function isOrderDate(value) {
-    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (typeof value !== "string") return false;
+    var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match) return false;
+    var year = Number(match[1]);
+    var month = Number(match[2]);
+    var day = Number(match[3]);
+    if (month < 1 || month > 12) return false;
+    return day >= 1 && day <= daysInMonth(year, month);
   }
 
   function utcMsFromDateString(value) {
@@ -101,7 +119,8 @@
     var fees = order.fees == null || order.fees === "" ? 0 : Number(order.fees);
     if (!isFinite(quantity) || quantity <= 0) return null;
     if (!isFinite(price) || price < 0) return null;
-    if (!isFinite(fees) || fees < 0) fees = 0;
+    // Bug E: drop negative or non-finite fees instead of coercing them to 0.
+    if (!isFinite(fees) || fees < 0) return null;
     if (!isOrderDate(order.date)) return null;
     return {
       id: typeof order.id === "string" && order.id ? order.id : uid(),
