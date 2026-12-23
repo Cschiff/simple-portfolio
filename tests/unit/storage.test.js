@@ -134,6 +134,79 @@ describe("storage corrupt load recovery inputs", function () {
     assert.equal(loaded.loadWarnings.droppedOrders[0].reason, "invalid side");
     assert.equal(loaded.state.portfolios[0].assets[0].orders.length, 1);
     assert.equal(loaded.state.portfolios[0].assets[0].orders[0].id, "o1");
+    assert.equal(loaded.cleaned, true);
+  });
+
+  it("refuses an oversell document on load and keeps the raw bytes", function () {
+    const doc = validDoc();
+    doc.portfolios[0].assets[0].orders.push({
+      id: "o2",
+      side: "sell",
+      quantity: 9,
+      price: 100,
+      date: "2026-01-03",
+      fees: 0,
+      createdAt: 2
+    });
+    const raw = JSON.stringify(doc);
+    const inspected = Storage.inspectRawDocument(raw);
+    assert.equal(inspected.loadedValid, false);
+    assert.ok(inspected.recovery);
+    assert.equal(inspected.recovery.raw, raw);
+    assert.match(inspected.recovery.reason, /sell/i);
+    assert.deepEqual(inspected.state.portfolios, []);
+
+    const store = memoryStorage({ [Storage.STORAGE_KEY]: raw });
+    const loaded = Storage.loadFromStorage(store);
+    assert.equal(loaded.loadedValid, false);
+    assert.equal(store.getItem(Storage.CORRUPT_KEY), raw);
+    assert.equal(store.getItem(Storage.STORAGE_KEY), raw);
+  });
+
+  it("refuses a document that becomes an oversell after dropping an invalid buy", function () {
+    const doc = validDoc();
+    doc.portfolios[0].assets[0].orders = [
+      {
+        id: "bad-buy",
+        side: "buy",
+        quantity: 0,
+        price: 100,
+        date: "2026-01-01",
+        fees: 0,
+        createdAt: 1
+      },
+      {
+        id: "sell",
+        side: "sell",
+        quantity: 1,
+        price: 100,
+        date: "2026-01-02",
+        fees: 0,
+        createdAt: 2
+      }
+    ];
+    const inspected = Storage.inspectRawDocument(JSON.stringify(doc));
+    assert.equal(inspected.loadedValid, false);
+    assert.ok(inspected.recovery);
+    assert.match(inspected.recovery.reason, /sell/i);
+  });
+
+  it("marks a clean saved document as not needing a persist", function () {
+    const saved = Storage.normalizeState(validDoc());
+    const loaded = Storage.inspectRawDocument(JSON.stringify(saved));
+    assert.equal(loaded.loadedValid, true);
+    assert.equal(loaded.cleaned, false);
+  });
+
+  it("marks a legacy quantity document as cleaned so load can persist the migrate", function () {
+    const doc = validDoc();
+    delete doc.portfolios[0].assets[0].orders;
+    doc.portfolios[0].assets[0].quantity = 2;
+    doc.portfolios[0].assets[0].entryPrice = 100;
+    const loaded = Storage.inspectRawDocument(JSON.stringify(doc));
+    assert.equal(loaded.loadedValid, true);
+    assert.equal(loaded.cleaned, true);
+    assert.equal(loaded.state.portfolios[0].assets[0].orders.length, 1);
   });
 });
 

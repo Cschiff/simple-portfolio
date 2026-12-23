@@ -427,7 +427,8 @@
       state: defaultState(),
       loadedValid: false,
       recovery: null,
-      loadWarnings: null
+      loadWarnings: null,
+      cleaned: false
     };
   }
 
@@ -439,8 +440,31 @@
         raw: typeof raw === "string" ? raw : "",
         reason: reason || "Stored portfolio data could not be loaded."
       },
-      loadWarnings: null
+      loadWarnings: null,
+      cleaned: false
     };
+  }
+
+  /** Dropped orders or a legacy quantity/entryPrice migrate are real content cleanup. */
+  function loadCleanedDocument(parsed, issues) {
+    if (issues && issues.droppedOrders && issues.droppedOrders.length) return true;
+    var cleaned = false;
+    ((parsed && parsed.portfolios) || []).forEach(function (portfolio) {
+      ((portfolio && portfolio.assets) || []).forEach(function (asset) {
+        if (asset && typeof asset === "object" && !Array.isArray(asset.orders)) {
+          cleaned = true;
+        }
+      });
+    });
+    return cleaned;
+  }
+
+  function oversellLoadReason(assetName) {
+    return (
+      'A sell on "' +
+      (assetName || "asset") +
+      '" is larger than the shares bought before that date.'
+    );
   }
 
   /**
@@ -466,11 +490,19 @@
     var loadWarnings = issues.droppedOrders.length
       ? { droppedOrders: issues.droppedOrders.slice() }
       : null;
+    var next = normalizeState(migrated.data);
+    // Bug 3: refuse an oversell document on load the same way import blocks it.
+    // Normalize can also produce an oversell after dropping an invalid buy.
+    var oversell = Orders.findOversell(next);
+    if (oversell) {
+      return recoveryLoadResult(raw, oversellLoadReason(oversell));
+    }
     return {
-      state: normalizeState(migrated.data),
+      state: next,
       loadedValid: true,
       recovery: null,
-      loadWarnings: loadWarnings
+      loadWarnings: loadWarnings,
+      cleaned: loadCleanedDocument(migrated.data, issues)
     };
   }
 
@@ -568,7 +600,16 @@
         state: null
       };
     }
-    return { ok: true, error: null, state: normalizeState(migrated.data) };
+    var next = normalizeState(migrated.data);
+    var oversell = Orders.findOversell(next);
+    if (oversell) {
+      return {
+        ok: false,
+        error: "The last-good snapshot cannot be restored: " + oversellLoadReason(oversell),
+        state: null
+      };
+    }
+    return { ok: true, error: null, state: next };
   }
 
   var api = {

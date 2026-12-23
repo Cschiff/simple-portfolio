@@ -171,6 +171,8 @@
   var isQuoteTimeout = Quotes.isQuoteTimeout;
 
   var loadedValidStorage = false;
+  /** True when load dropped orders or migrated legacy quantity/entryPrice. */
+  var loadedCleanedStorage = false;
   /** Set when primary localStorage failed parse/validate; raw kept for export (Phase 3). */
   var storageRecovery = null;
   /** One-time load warnings (e.g. dropped orders) after a successful normalize (Phase 3). */
@@ -178,7 +180,8 @@
   /** Another tab wrote the primary key while this page is open (Phase 3). */
   var tabConflict = false;
   var state = loadState();
-  if (loadedValidStorage) saveState();
+  // Bug 7: persist only a real cleanup. A healthy already-saved document must not rewrite.
+  if (loadedValidStorage && loadedCleanedStorage) saveState();
   var selectedPortfolioId = null;
   var editingAssetId = null;
   var historyAssetId = null;
@@ -200,15 +203,55 @@
     storageRecovery = null;
     loadWarnings = null;
     loadedValidStorage = false;
+    loadedCleanedStorage = false;
     var result = Storage.loadFromStorage(window.localStorage);
     if (result.recovery) {
       storageRecovery = result.recovery;
       loadedValidStorage = false;
+      loadedCleanedStorage = false;
       return result.state;
     }
     loadWarnings = result.loadWarnings;
     loadedValidStorage = !!result.loadedValid;
+    loadedCleanedStorage = !!result.cleaned;
     return result.state;
+  }
+
+  function cloneWorkingState(doc) {
+    return JSON.parse(JSON.stringify(doc));
+  }
+
+  function snapshotWorkingDocument() {
+    return {
+      state: cloneWorkingState(state),
+      selectedPortfolioId: selectedPortfolioId,
+      editingAssetId: editingAssetId,
+      historyAssetId: historyAssetId,
+      orderAssetId: orderAssetId,
+      editingOrderId: editingOrderId,
+      inlineEdit: inlineEdit
+        ? { portfolioId: inlineEdit.portfolioId, assetId: inlineEdit.assetId }
+        : null
+    };
+  }
+
+  function restoreWorkingDocument(snapshot) {
+    if (!snapshot) return;
+    state = snapshot.state;
+    selectedPortfolioId = snapshot.selectedPortfolioId;
+    editingAssetId = snapshot.editingAssetId;
+    historyAssetId = snapshot.historyAssetId;
+    orderAssetId = snapshot.orderAssetId;
+    editingOrderId = snapshot.editingOrderId;
+    inlineEdit = snapshot.inlineEdit;
+  }
+
+  /** Bug B: a failed save must not leave memory ahead of the stored document. */
+  function saveAfterMutation(snapshot) {
+    if (saveState()) return true;
+    restoreWorkingDocument(snapshot);
+    render();
+    return false;
   }
 
   function recoveryWriteBlocked() {
@@ -881,6 +924,7 @@
       updateHealthWatch();
       return Promise.resolve();
     }
+    var revalidateSnapshot = snapshotWorkingDocument();
 
     var invalidNames = [];
     var incompleteNames = [];
@@ -935,7 +979,9 @@
     )
       .then(function () {
         if (clearedAny || incompleteNames.length) {
-          saveState();
+          if (!saveState()) {
+            restoreWorkingDocument(revalidateSnapshot);
+          }
           render();
         }
         updateHealthWatch();
@@ -1258,13 +1304,16 @@
     allAssets().forEach(function (asset) {
       assetsById[asset.id] = asset;
     });
+    var refreshSnapshot = snapshotWorkingDocument();
     var errorMessages = [];
     var pending = requests.slice();
     var attempt = 1;
 
     function finish() {
       recomputeOrderResults(state);
-      saveState();
+      if (!saveState()) {
+        restoreWorkingDocument(refreshSnapshot);
+      }
       render();
       setPriceStatus(
         errorMessages.length
@@ -1385,8 +1434,9 @@
         // Commit date only after the attempt cycle settles (success, hard errors, or empty).
         var nextDate = Quotes.dailyRefreshDateAfterCycle(today, result);
         if (nextDate) {
+          var dailySnapshot = snapshotWorkingDocument();
           state.lastDailyRefreshDate = nextDate;
-          saveState();
+          saveAfterMutation(dailySnapshot);
         }
       })
       .finally(function () {
@@ -1751,6 +1801,8 @@
       alert(
         "Restored last-good into memory, but could not write it to this browser. Export a backup now."
       );
+      state = loadState();
+      selectedPortfolioId = null;
     }
     render();
     updateHealthWatch();
@@ -2266,8 +2318,13 @@
       fillAssetSelects();
       els.assetPlatform.value = existing;
     } else {
+      var platformSnapshot = snapshotWorkingDocument();
       state.platforms.push(name);
-      saveState();
+      if (!saveAfterMutation(platformSnapshot)) {
+        fillAssetSelects();
+        hideNewPlatformRow();
+        return;
+      }
       fillAssetSelects();
       els.assetPlatform.value = name;
     }
@@ -2287,8 +2344,13 @@
       fillAssetSelects();
       els.assetType.value = existing;
     } else {
+      var typeSnapshot = snapshotWorkingDocument();
       state.assetTypes.push(name);
-      saveState();
+      if (!saveAfterMutation(typeSnapshot)) {
+        fillAssetSelects();
+        hideNewTypeRow();
+        return;
+      }
       fillAssetSelects();
       els.assetType.value = name;
     }
@@ -2303,6 +2365,7 @@
   }
 
   function addPortfolio() {
+    var snapshot = snapshotWorkingDocument();
     var portfolio = {
       id: uid(),
       name: "Untitled portfolio",
@@ -2310,7 +2373,7 @@
     };
     state.portfolios.push(portfolio);
     selectedPortfolioId = portfolio.id;
-    saveState();
+    if (!saveAfterMutation(snapshot)) return;
     render();
     els.portfolioName.focus();
     els.portfolioName.select();
@@ -2320,11 +2383,12 @@
     var portfolio = findPortfolio(selectedPortfolioId);
     if (!portfolio) return;
     if (!confirm("Delete \"" + portfolio.name + "\" and all of its assets?")) return;
+    var snapshot = snapshotWorkingDocument();
     state.portfolios = state.portfolios.filter(function (item) {
       return item.id !== portfolio.id;
     });
     selectedPortfolioId = null;
-    saveState();
+    if (!saveAfterMutation(snapshot)) return;
     render();
   }
 
@@ -2372,6 +2436,7 @@
   function commitAsset(payload) {
     var portfolio = findPortfolio(selectedPortfolioId);
     if (!portfolio) return;
+    var snapshot = snapshotWorkingDocument();
     var tickerUnvalidated = payload.custom ? false : !!payload.tickerUnvalidated;
     if (editingAssetId) {
       var existing = portfolio.assets.find(function (asset) {
@@ -2417,7 +2482,10 @@
 
     editingAssetId = null;
     els.assetDialog.close();
-    saveState();
+    if (!saveAfterMutation(snapshot)) {
+      updateHealthWatch();
+      return;
+    }
     render();
     updateHealthWatch();
   }
@@ -2494,10 +2562,11 @@
     });
     if (!asset) return;
     if (!confirm("Delete \"" + asset.name + "\"?")) return;
+    var snapshot = snapshotWorkingDocument();
     portfolio.assets = portfolio.assets.filter(function (item) {
       return item.id !== assetId;
     });
-    saveState();
+    if (!saveAfterMutation(snapshot)) return;
     render();
   }
 
@@ -2514,8 +2583,9 @@
     }
     var value = Number(input.value);
     if (isFinite(value) && value >= 0) {
+      var snapshot = snapshotWorkingDocument();
       asset.value = value;
-      saveState();
+      if (!saveAfterMutation(snapshot)) return;
     }
     render();
   }
@@ -2733,6 +2803,7 @@
     var next = pendingImport.next;
     pendingImport = null;
     if (els.importDialog.open) els.importDialog.close();
+    var snapshot = snapshotWorkingDocument();
     state = next;
     selectedPortfolioId = null;
     editingAssetId = null;
@@ -2740,7 +2811,7 @@
     orderAssetId = null;
     editingOrderId = null;
     inlineEdit = null;
-    saveState();
+    if (!saveAfterMutation(snapshot)) return;
     render();
     updateHealthWatch();
     updateDailyRefreshWatch();
@@ -2839,8 +2910,12 @@
   document.getElementById("btn-refresh-prices").addEventListener("click", refreshPrices);
   if (els.dailyRefreshEnabled) {
     els.dailyRefreshEnabled.addEventListener("change", function () {
+      var snapshot = snapshotWorkingDocument();
       state.dailyRefreshEnabled = !!els.dailyRefreshEnabled.checked;
-      saveState();
+      if (!saveAfterMutation(snapshot)) {
+        updateDailyRefreshWatch();
+        return;
+      }
       updateDailyRefreshWatch();
       if (!state.dailyRefreshEnabled) return;
       checkBackend().then(function () {
@@ -2923,9 +2998,10 @@
     var portfolio = findPortfolio(selectedPortfolioId);
     if (!portfolio) return;
     var name = els.portfolioName.value.trim() || "Untitled portfolio";
+    var snapshot = snapshotWorkingDocument();
     portfolio.name = name;
     els.portfolioName.value = name;
-    saveState();
+    if (!saveAfterMutation(snapshot)) return;
     render();
   });
 
