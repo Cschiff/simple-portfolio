@@ -66,12 +66,16 @@
     assetPlatform: document.getElementById("asset-platform"),
     assetType: document.getElementById("asset-type"),
     assetRisk: document.getElementById("asset-risk"),
+    assetQuantity: document.getElementById("asset-quantity"),
+    assetQuantityHint: document.getElementById("asset-quantity-hint"),
+    assetPrice: document.getElementById("asset-price"),
     assetValue: document.getElementById("asset-value"),
     assetPriceUrl: document.getElementById("asset-price-url"),
     assetProvider: document.getElementById("asset-provider"),
     assetTicker: document.getElementById("asset-ticker"),
     assetCustom: document.getElementById("asset-custom"),
     priceApiFields: document.getElementById("price-api-fields"),
+    manualPriceFields: document.getElementById("manual-price-fields"),
     tickerStatus: document.getElementById("ticker-status"),
     assetSubmit: document.querySelector("#asset-form button[type='submit']"),
     pnlSummary: document.getElementById("pnl-summary"),
@@ -769,6 +773,34 @@
     );
   }
 
+  function customUnitPrice(asset) {
+    if (!asset || !isCustomAsset(asset)) return "";
+    var results = state.orderResults && state.orderResults.byAssetId
+      ? state.orderResults.byAssetId[asset.id]
+      : null;
+    if (results && results.averageBuyPrice != null && isFinite(results.averageBuyPrice)) {
+      return results.averageBuyPrice;
+    }
+    var qty = remainingQuantity(asset);
+    var value = Number(asset.value);
+    if (qty > 0 && isFinite(value) && value >= 0) return value / qty;
+    return "";
+  }
+
+  function openingBuyFromForm(asset, quantity, price) {
+    return {
+      id: uid(),
+      side: "buy",
+      quantity: quantity,
+      price: price,
+      date: localDateString(),
+      fees: 0,
+      account: (asset && asset.platform) || "",
+      notes: "",
+      createdAt: Date.now()
+    };
+  }
+
   function setTickerStatus(message, opts) {
     if (!els.tickerStatus) return;
     opts = opts || {};
@@ -1028,6 +1060,11 @@
   function syncPriceFields() {
     var custom = els.assetCustom.checked;
     els.priceApiFields.hidden = custom;
+    els.manualPriceFields.hidden = !custom;
+    els.assetPrice.disabled = !custom;
+    els.assetValue.required = custom;
+    els.assetValue.disabled = !custom;
+    els.assetPriceUrl.disabled = !custom;
     if (custom) setTickerStatus("");
     if (!custom && !els.assetProvider.value) {
       els.assetProvider.value = defaultProvider(els.assetType.value);
@@ -2409,6 +2446,12 @@
     els.assetPlatform.value = asset && asset.platform ? asset.platform : "";
     els.assetType.value = asset ? asset.type : allAssetTypes()[0];
     els.assetRisk.value = asset ? asset.risk : "Medium";
+    els.assetQuantity.value = asset ? remainingQuantity(asset) : "";
+    els.assetQuantity.disabled = !!(asset && hasAssetOrders(asset));
+    if (els.assetQuantityHint) {
+      els.assetQuantityHint.hidden = !(asset && hasAssetOrders(asset));
+    }
+    els.assetPrice.value = customUnitPrice(asset);
     els.assetValue.value = asset ? asset.value : "";
     els.assetPriceUrl.value = asset ? asset.priceUrl || "" : "";
     els.assetCustom.checked = asset
@@ -2460,11 +2503,17 @@
         existing.ticker = payload.ticker;
         existing.tickerUnvalidated = tickerUnvalidated;
         if (!Array.isArray(existing.orders)) existing.orders = [];
+        if (!hasAssetOrders(existing) && payload.quantity > 0) {
+          existing.orders = [
+            openingBuyFromForm(existing, payload.quantity, payload.custom ? payload.unitPrice : 0)
+          ];
+          existing.quantity = payload.quantity;
+        }
         if (tickerChanged) existing.lastQuote = null;
         syncDerivedAssetValue(existing);
       }
     } else {
-      portfolio.assets.push({
+      var created = {
         id: uid(),
         name: payload.name,
         platform: payload.platform,
@@ -2475,11 +2524,17 @@
         custom: payload.custom,
         provider: payload.provider,
         ticker: payload.ticker,
-        quantity: 0,
+        quantity: payload.quantity > 0 ? payload.quantity : 0,
         orders: [],
         lastQuote: null,
         tickerUnvalidated: tickerUnvalidated
-      });
+      };
+      if (payload.quantity > 0) {
+        created.orders = [
+          openingBuyFromForm(created, payload.quantity, payload.custom ? payload.unitPrice : 0)
+        ];
+      }
+      portfolio.assets.push(created);
     }
 
     editingAssetId = null;
@@ -2496,23 +2551,55 @@
     event.preventDefault();
     var portfolio = findPortfolio(selectedPortfolioId);
     if (!portfolio) return;
-    var value = Number(els.assetValue.value);
-    if (!isFinite(value) || value < 0) return;
+    var custom = els.assetCustom.checked;
+    var quantityRaw = els.assetQuantity.disabled ? "" : String(els.assetQuantity.value || "").trim();
+    var quantity = quantityRaw === "" ? 0 : Number(quantityRaw);
+    if (!els.assetQuantity.disabled && (!isFinite(quantity) || quantity < 0)) return;
 
-    var rawUrl = els.assetPriceUrl.value.trim();
-    var priceUrl = normalizePriceUrl(rawUrl);
-    if (rawUrl && !priceUrl) {
-      alert("Enter a valid http or https price link.");
-      els.assetPriceUrl.focus();
-      return;
+    var value;
+    var priceUrl;
+    var unitPrice = 0;
+    if (custom) {
+      value = Number(els.assetValue.value);
+      if (!isFinite(value) || value < 0) return;
+
+      var priceRaw = String(els.assetPrice.value || "").trim();
+      if (priceRaw !== "") {
+        unitPrice = Number(priceRaw);
+        if (!isFinite(unitPrice) || unitPrice < 0) return;
+      }
+
+      var rawUrl = els.assetPriceUrl.value.trim();
+      priceUrl = normalizePriceUrl(rawUrl);
+      if (rawUrl && !priceUrl) {
+        alert("Enter a valid http or https price link.");
+        els.assetPriceUrl.focus();
+        return;
+      }
+    } else {
+      // Quoted source: price comes from the provider. Do not read hidden Price / Value / price link.
+      var existing = editingAssetId
+        ? portfolio.assets.find(function (asset) {
+            return asset.id === editingAssetId;
+          })
+        : null;
+      if (existing && !isCustomAsset(existing)) {
+        value = Number(existing.value);
+        if (!isFinite(value) || value < 0) value = 0;
+        priceUrl = existing.priceUrl || "";
+      } else {
+        value = 0;
+        priceUrl = "";
+      }
     }
 
-    var custom = els.assetCustom.checked;
     var payload = {
       name: els.assetName.value.trim(),
       platform: els.assetPlatform.value.trim(),
       type: els.assetType.value,
       risk: els.assetRisk.value,
+      quantity: quantity,
+      unitPrice: unitPrice,
       value: value,
       priceUrl: priceUrl,
       custom: custom,
