@@ -15,6 +15,7 @@ test.describe("F13 platform required", function () {
     await expect(page.locator("#asset-dialog")).toBeVisible();
     await expect(page.locator("#asset-platform")).toHaveValue("");
     await page.locator("#asset-name").fill("No platform");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("10");
     await page.locator("#asset-form button[type='submit']").click();
     await expect(page.locator("#asset-dialog")).toBeVisible();

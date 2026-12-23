@@ -36,8 +36,7 @@ test.describe("quoted vs custom asset form fields", function () {
     await createPortfolio(page, "Fields");
     await page.locator("#btn-add-asset").click();
     await expect(page.locator("#asset-dialog")).toBeVisible();
-
-    await page.locator("#asset-type").selectOption("Stocks");
+    await expect(page.locator("#asset-type")).toHaveValue("Stocks");
     await expect(page.locator("#asset-custom")).not.toBeChecked();
     await expectQuotedFields(page);
 
@@ -54,8 +53,18 @@ test.describe("quoted vs custom asset form fields", function () {
     await page.locator("#asset-custom").setChecked(false);
     await expectQuotedFields(page);
 
+    await page.locator("#asset-type").selectOption("Cash");
+    await expect(page.locator("#asset-custom")).toBeChecked();
+    await expectCustomFields(page);
+
     await page.locator("#btn-asset-cancel").click();
     await expect(page.locator("#asset-dialog")).toBeHidden();
+
+    await page.locator("#btn-add-asset").click();
+    await expect(page.locator("#asset-dialog")).toBeVisible();
+    await expect(page.locator("#asset-type")).toHaveValue("Stocks");
+    await expectQuotedFields(page);
+    await page.locator("#btn-asset-cancel").click();
   });
 
   test("quoted save stores quantity and ignores hidden Price, Value, and price link", async function ({
@@ -66,7 +75,7 @@ test.describe("quoted vs custom asset form fields", function () {
     await page.locator("#btn-add-asset").click();
     await page.locator("#asset-name").fill("Apple");
     await page.locator("#asset-platform").selectOption("Interactive Brokers");
-    await page.locator("#asset-type").selectOption("Stocks");
+    await expect(page.locator("#asset-type")).toHaveValue("Stocks");
     await expectQuotedFields(page);
     await page.locator("#asset-quantity").fill("5");
     await page.locator("#asset-ticker").fill("AAPL");

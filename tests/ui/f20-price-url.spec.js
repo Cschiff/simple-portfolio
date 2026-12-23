@@ -26,6 +26,7 @@ test.describe("F20 price URL", function () {
     await page.locator("#btn-add-asset").click();
     await page.locator("#asset-name").fill("Linked");
     await page.locator("#asset-platform").selectOption("Nexo");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("20");
     await page.locator("#asset-price-url").fill("https://example.com/price");
     await page.locator("#asset-form button[type='submit']").click();
@@ -37,6 +38,7 @@ test.describe("F20 price URL", function () {
     await page.locator("#btn-add-asset").click();
     await page.locator("#asset-name").fill("Bad link");
     await page.locator("#asset-platform").selectOption("Nexo");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("5");
     await page.locator("#asset-price-url").fill("ftp://example.com/price");
     await page.locator("#asset-form button[type='submit']").click();

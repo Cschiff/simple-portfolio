@@ -339,6 +339,8 @@ async function addAsset(page, fields) {
   await page.locator("#asset-platform").selectOption(fields.platform || "Binance");
   if (fields.type) {
     await page.locator("#asset-type").selectOption(fields.type);
+  } else if (fields.custom) {
+    await page.locator("#asset-type").selectOption("Cash");
   }
   const custom =
     fields.custom != null

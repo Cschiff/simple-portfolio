@@ -773,6 +773,17 @@
     );
   }
 
+  function defaultAddType() {
+    var types = allAssetTypes();
+    var i;
+    // New assets open on a quoted source so Price / Value / price link stay hidden
+    // until Custom is chosen. Cash-like types still switch to Custom when selected.
+    for (i = 0; i < types.length; i++) {
+      if (!defaultCustom(types[i])) return types[i];
+    }
+    return types[0] || "Stocks";
+  }
+
   function customUnitPrice(asset) {
     if (!asset || !isCustomAsset(asset)) return "";
     var results = state.orderResults && state.orderResults.byAssetId
@@ -2444,7 +2455,7 @@
     els.assetDialogTitle.textContent = asset ? "Edit asset" : "Add asset";
     els.assetName.value = asset ? asset.name : "";
     els.assetPlatform.value = asset && asset.platform ? asset.platform : "";
-    els.assetType.value = asset ? asset.type : allAssetTypes()[0];
+    els.assetType.value = asset ? asset.type : defaultAddType();
     els.assetRisk.value = asset ? asset.risk : "Medium";
     els.assetQuantity.value = asset ? remainingQuantity(asset) : "";
     els.assetQuantity.disabled = !!(asset && hasAssetOrders(asset));

@@ -43,6 +43,7 @@ test.describe("F2 asset CRUD", function () {
     await expect(page.locator("#asset-dialog")).toBeVisible();
     await page.locator("#asset-name").fill("BTC");
     await page.locator("#asset-platform").selectOption("Nexo");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("50");
     await page.locator("#asset-form button[type='submit']").click();
     await expect(page.locator("#asset-dialog")).toBeHidden();

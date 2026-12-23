@@ -27,6 +27,7 @@ test.describe("F33 price URL validation", function () {
     await page.locator("#btn-add-asset").click();
     await page.locator("#asset-name").fill("Http ok");
     await page.locator("#asset-platform").selectOption("Binance");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("8");
     await page.locator("#asset-price-url").fill("http://example.com/ok");
     await page.locator("#asset-form button[type='submit']").click();
@@ -36,6 +37,7 @@ test.describe("F33 price URL validation", function () {
     await page.locator("#btn-add-asset").click();
     await page.locator("#asset-name").fill("Blocked");
     await page.locator("#asset-platform").selectOption("Binance");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("8");
     await page.locator("#asset-price-url").fill("javascript:alert(1)");
     await page.locator("#asset-form button[type='submit']").click();
