@@ -174,6 +174,21 @@ describe("storage save return and snapshots", function () {
     assert.equal(saved.portfolios[0].name, "Renamed");
   });
 
+  it("does not copy a corrupt previous primary into last-good", function () {
+    const lastGood = JSON.stringify(validDoc());
+    const store = memoryStorage({
+      [Storage.STORAGE_KEY]: "{not-json",
+      [Storage.LAST_GOOD_KEY]: lastGood,
+      [Storage.CORRUPT_KEY]: "{not-json"
+    });
+    const next = Storage.normalizeState(validDoc({ dailyRefreshEnabled: true }));
+    assert.equal(Storage.saveToStorage(store, next).ok, true);
+    assert.equal(store.getItem(Storage.LAST_GOOD_KEY), lastGood);
+    assert.equal(store.getItem(Storage.CORRUPT_KEY), "{not-json");
+    const saved = JSON.parse(store.getItem(Storage.STORAGE_KEY));
+    assert.equal(saved.dailyRefreshEnabled, true);
+  });
+
   it("returns oversell without writing", function () {
     const doc = validDoc();
     doc.portfolios[0].assets[0].orders.push({

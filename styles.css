@@ -462,6 +462,11 @@ main {
   border-color: var(--line);
 }
 
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .btn-secondary:hover,
 .btn-ghost:hover {
   background: #eef2f0;
