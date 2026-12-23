@@ -339,19 +339,31 @@ async function addAsset(page, fields) {
   await page.locator("#asset-platform").selectOption(fields.platform || "Binance");
   if (fields.type) {
     await page.locator("#asset-type").selectOption(fields.type);
+  } else if (fields.custom) {
+    await page.locator("#asset-type").selectOption("Cash");
   }
   const custom =
     fields.custom != null
       ? fields.custom
       : fields.type === "Cash" || fields.type === "Other" || fields.type === "Real Estate";
   await page.locator("#asset-custom").setChecked(!!custom);
+  if (fields.quantity != null) {
+    await page.locator("#asset-quantity").fill(String(fields.quantity));
+  }
   if (!custom) {
     if (fields.provider) {
       await page.locator("#asset-provider").selectOption(fields.provider);
     }
     await page.locator("#asset-ticker").fill(fields.ticker);
+  } else {
+    if (fields.price != null) {
+      await page.locator("#asset-price").fill(String(fields.price));
+    }
+    await page.locator("#asset-value").fill(String(fields.value != null ? fields.value : 0));
+    if (fields.priceUrl != null) {
+      await page.locator("#asset-price-url").fill(fields.priceUrl);
+    }
   }
-  await page.locator("#asset-value").fill(String(fields.value != null ? fields.value : 0));
   await page.locator("#asset-form button[type='submit']").click();
   await expect(page.locator("#asset-dialog")).toBeHidden();
   await expect(assetRow(page, fields.name)).toBeVisible();

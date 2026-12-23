@@ -11,16 +11,16 @@ const {
 } = require("./helpers");
 
 test.describe("F2 asset CRUD", function () {
-  test("add, edit, and delete assets; same name on two platforms stays two rows; no quantity editors", async function ({
+  test("add, edit, and delete assets; same name on two platforms stays two rows; quantity is on the add form", async function ({
     page,
     app
   }) {
     await createPortfolio(page, "Assets");
     await page.locator("#btn-add-asset").click();
     await expect(page.locator("#asset-dialog")).toBeVisible();
-    await expect(page.locator("#asset-dialog #asset-quantity")).toHaveCount(0);
+    await expect(page.locator("#asset-dialog #asset-quantity")).toBeVisible();
+    await expect(page.locator("#asset-dialog")).toContainText("Quantity");
     await expect(page.locator("#asset-dialog #asset-entry-price")).toHaveCount(0);
-    await expect(page.locator("#asset-dialog label").filter({ hasText: /^Quantity$/ })).toHaveCount(0);
     await page.locator("#btn-asset-cancel").click();
 
     await addAsset(page, {
@@ -43,6 +43,7 @@ test.describe("F2 asset CRUD", function () {
     await expect(page.locator("#asset-dialog")).toBeVisible();
     await page.locator("#asset-name").fill("BTC");
     await page.locator("#asset-platform").selectOption("Nexo");
+    await page.locator("#asset-type").selectOption("Cash");
     await page.locator("#asset-value").fill("50");
     await page.locator("#asset-form button[type='submit']").click();
     await expect(page.locator("#asset-dialog")).toBeHidden();

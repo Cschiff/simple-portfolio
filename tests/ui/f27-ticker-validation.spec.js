@@ -21,7 +21,6 @@ async function fillListedAsset(page, name, ticker) {
   await page.locator("#asset-custom").setChecked(false);
   await page.locator("#asset-provider").selectOption("finnhub");
   await page.locator("#asset-ticker").fill(ticker);
-  await page.locator("#asset-value").fill("0");
 }
 
 test.describe("F27 ticker validation", function () {

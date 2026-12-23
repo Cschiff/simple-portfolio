@@ -65,7 +65,7 @@ test.describe("F23 quantity × quote", function () {
     expect(asset.value).toBe(650);
   });
 
-  test("listed asset with no orders keeps the manual value and quantity 0", async function ({
+  test("listed asset with no quantity keeps quantity 0; entered quantity becomes remaining qty", async function ({
     page,
     app
   }) {
@@ -76,21 +76,38 @@ test.describe("F23 quantity × quote", function () {
       type: "Stocks",
       custom: false,
       provider: "finnhub",
-      ticker: "MSFT",
-      value: 1234
+      ticker: "MSFT"
     });
 
     await refreshPrices(page);
     const row = assetRow(page, "MSFT");
     await expect(row.locator("td").nth(4)).toContainText(money(400));
-    await expect(row.locator("[data-edit-value]")).toHaveText(money(1234));
+    await expect(row.locator("[data-edit-value]")).toHaveText(money(0));
     await expect(row.getByText("No orders yet")).toBeVisible();
 
-    const state = await readState(page);
-    const asset = state.portfolios[0].assets[0];
+    let state = await readState(page);
+    let asset = state.portfolios[0].assets[0];
     expect(asset.quantity).toBe(0);
     expect(asset.orders).toEqual([]);
-    expect(asset.value).toBe(1234);
+    expect(asset.value).toBe(0);
+
+    await addAsset(page, {
+      name: "MSFT lot",
+      type: "Stocks",
+      custom: false,
+      provider: "finnhub",
+      ticker: "MSFT",
+      quantity: 3
+    });
+    await refreshPrices(page);
+    await expect(assetRow(page, "MSFT lot").locator(".value-static")).toHaveText(money(1200));
+    state = await readState(page);
+    asset = state.portfolios[0].assets.find(function (item) {
+      return item.name === "MSFT lot";
+    });
+    expect(asset.quantity).toBe(3);
+    expect(asset.orders).toHaveLength(1);
+    expect(asset.value).toBe(1200);
   });
 
   test("closed holding stays listed with market value 0", async function ({ page, app }) {

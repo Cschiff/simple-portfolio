@@ -278,12 +278,14 @@ main {
   font-size: 0.78rem;
 }
 
-#price-api-fields {
+#price-api-fields,
+#manual-price-fields {
   display: grid;
   gap: 12px;
 }
 
-#price-api-fields[hidden] {
+#price-api-fields[hidden],
+#manual-price-fields[hidden] {
   display: none;
 }
 

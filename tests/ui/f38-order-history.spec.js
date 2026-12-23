@@ -362,13 +362,13 @@ test.describe("F38 order history", function () {
     await expectIndicator(page, "#portfolio-indicators", "remaining-cost", money(1000));
   });
 
-  test("asset dialog has no quantity or entry-price editors", async function ({ page, app }) {
+  test("asset dialog asks for quantity and has no entry-price editor", async function ({ page, app }) {
     await createPortfolio(page, "Dialog");
     await page.locator("#btn-add-asset").click();
     await expect(page.locator("#asset-dialog")).toBeVisible();
-    await expect(page.locator("#asset-dialog #asset-quantity")).toHaveCount(0);
+    await expect(page.locator("#asset-dialog #asset-quantity")).toBeVisible();
+    await expect(page.locator("#asset-dialog")).toContainText("Quantity");
     await expect(page.locator("#asset-dialog #asset-entry-price")).toHaveCount(0);
     await expect(page.locator("#asset-dialog")).not.toContainText("Entry price");
-    await expect(page.locator("#asset-dialog label").filter({ hasText: /^Quantity$/ })).toHaveCount(0);
   });
 });
