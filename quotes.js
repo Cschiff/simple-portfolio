@@ -62,6 +62,39 @@
     return n;
   }
 
+  function hasCoinGeckoQuote(requests) {
+    return (requests || []).some(function (req) {
+      if (!req || String(req.provider || "").toLowerCase() !== "coingecko") {
+        return false;
+      }
+      return !!String(req.ticker || "").trim();
+    });
+  }
+
+  /**
+   * Request-aware client abort budget. Finnhub-only and empty lists keep
+   * quoteFetchTimeoutMs(uniqueFinnhub). When any CoinGecko quote is pending,
+   * add one sequential 20s provider timeout, then Finnhub waves * 20s, plus 5s,
+   * still floored at 25s and soft-capped at 120s. CoinGecko-only stays on the
+   * 25s floor because one 20s call plus 5s fits.
+   */
+  function quoteFetchTimeoutMsForRequests(requests) {
+    var uniqueFinnhub = countUniqueFinnhub(requests);
+    if (!hasCoinGeckoQuote(requests)) {
+      return quoteFetchTimeoutMs(uniqueFinnhub);
+    }
+    var finnhubWaves =
+      uniqueFinnhub === 0 ? 0 : Math.ceil(uniqueFinnhub / FINNHUB_CONCURRENCY);
+    var sized =
+      BACKEND_PROVIDER_TIMEOUT_MS +
+      finnhubWaves * BACKEND_PROVIDER_TIMEOUT_MS +
+      5000;
+    return Math.min(
+      QUOTE_TIMEOUT_CAP_MS,
+      Math.max(QUOTE_TIMEOUT_FLOOR_MS, sized)
+    );
+  }
+
   /**
    * Group quote requests by (provider, ticker). Client POST still sends one row
    * per asset id; grouping is for timeout sizing and tests.
@@ -223,6 +256,7 @@
     QUOTE_FETCH_TIMEOUT_MS: QUOTE_FETCH_TIMEOUT_MS,
     QUOTE_MAX_ATTEMPTS: QUOTE_MAX_ATTEMPTS,
     quoteFetchTimeoutMs: quoteFetchTimeoutMs,
+    quoteFetchTimeoutMsForRequests: quoteFetchTimeoutMsForRequests,
     normalizeQuoteTicker: normalizeQuoteTicker,
     quoteDedupeKey: quoteDedupeKey,
     countUniqueFinnhub: countUniqueFinnhub,

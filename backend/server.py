@@ -48,7 +48,7 @@ SQLITE_BUSY_TIMEOUT_MS = 3000
 
 
 class JsonBodyError(Exception):
-    """Client JSON body rejected before parse (size or Content-Length)."""
+    """Client JSON body rejected (size, Content-Length, or parse)."""
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -132,7 +132,10 @@ def json_body(handler: BaseHTTPRequestHandler) -> dict:
     raw = handler.rfile.read(length) if length else b"{}"
     if not raw:
         return {}
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise JsonBodyError(400, "Invalid JSON") from exc
 
 
 def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
@@ -240,7 +243,11 @@ def http_get_json(url: str, headers: dict | None = None) -> dict:
     request = urllib.request.Request(url, headers=headers or {"Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
+            raw = response.read()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError("Provider returned invalid JSON") from exc
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         if exc.code == 429:
@@ -443,7 +450,13 @@ def handle_lookup(query: dict[str, list[str]]) -> dict:
         if provider == "coingecko":
             return lookup_coingecko(ticker)
         return lookup_finnhub(ticker)
-    except (ProviderTimeoutError, ProviderRateLimitError, RuntimeError) as exc:
+    except (
+        ProviderTimeoutError,
+        ProviderRateLimitError,
+        RuntimeError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ) as exc:
         return classify_lookup_exception(provider, ticker, exc)
 
 
@@ -523,7 +536,7 @@ def handle_quotes(body: dict) -> dict:
         except ProviderRateLimitError as exc:
             gecko_error = str(exc)
             gecko_rate_limit_exc = exc
-        except RuntimeError as exc:
+        except (RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             gecko_error = str(exc)
             gecko_timeout = is_timeout_exception(exc)
 
@@ -575,7 +588,7 @@ def handle_quotes(body: dict) -> dict:
             apply_quote_failure(result, exc)
         except ProviderRateLimitError as exc:
             apply_quote_failure(result, exc)
-        except RuntimeError as exc:
+        except (RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             apply_quote_failure(result, exc)
         results.append(result)
     return {"quotes": results}
@@ -707,8 +720,6 @@ class Handler(BaseHTTPRequestHandler):
             self._do_POST()
         except JsonBodyError as exc:
             send_json(self, exc.status, {"error": exc.message})
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            send_json(self, 400, {"error": "Invalid JSON"})
         except Exception as exc:  # noqa: BLE001 — keep the connection; return JSON 500
             self._send_internal_error(exc)
 

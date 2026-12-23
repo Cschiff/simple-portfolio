@@ -51,6 +51,25 @@ describe("quotes timeout classification and attempt split", function () {
     assert.equal(Quotes.quoteFetchTimeoutMs(0), 25000);
     assert.equal(Quotes.quoteFetchTimeoutMs(3), 25000);
     assert.equal(Quotes.quoteFetchTimeoutMs(4), 45000);
+    assert.equal(
+      Quotes.quoteFetchTimeoutMsForRequests([
+        { id: "aapl", provider: "finnhub", ticker: "AAPL" }
+      ]),
+      25000
+    );
+    assert.equal(
+      Quotes.quoteFetchTimeoutMsForRequests([
+        { id: "btc", provider: "coingecko", ticker: "bitcoin" }
+      ]),
+      25000
+    );
+    assert.equal(
+      Quotes.quoteFetchTimeoutMsForRequests([
+        { id: "btc", provider: "coingecko", ticker: "bitcoin" },
+        { id: "aapl", provider: "finnhub", ticker: "AAPL" }
+      ]),
+      45000
+    );
   });
 
   it("retries missing and timeout quotes before the last attempt", function () {

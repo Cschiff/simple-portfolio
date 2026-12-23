@@ -56,8 +56,8 @@ describe("quote refresh timeout budget", function () {
       { id: "btc", provider: "coingecko", ticker: "bitcoin" },
       { id: "aapl", provider: "finnhub", ticker: "AAPL" }
     ];
-    // Same sizing refreshPrices() uses today: Finnhub uniqueness only.
-    const timeoutMs = Quotes.quoteFetchTimeoutMs(Quotes.countUniqueFinnhub(pending));
+    // Same request-aware sizing refreshPrices() uses for the pending list.
+    const timeoutMs = Quotes.quoteFetchTimeoutMsForRequests(pending);
     const sequentialWorstCase =
       Quotes.BACKEND_PROVIDER_TIMEOUT_MS + Quotes.BACKEND_PROVIDER_TIMEOUT_MS + 5000;
     assert.ok(
