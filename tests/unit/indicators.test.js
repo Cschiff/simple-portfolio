@@ -949,3 +949,266 @@ describe("3.8 extra engine guards", function () {
     assert.equal(data.portfolios[0].assets[0].orders.length, 1);
   });
 });
+
+describe("staking rewards", function () {
+  it("accepts side reward and still drops unknown sides", function () {
+    const reward = Orders.normalizeOrder(
+      {
+        id: "r1",
+        side: "reward",
+        quantity: 10,
+        price: 0,
+        date: "2026-02-01",
+        fees: 0
+      },
+      makeAsset()
+    );
+    assert.equal(reward.side, "reward");
+    assert.equal(reward.quantity, 10);
+    assert.equal(reward.price, 0);
+    assert.equal(
+      Orders.normalizeOrder(
+        {
+          id: "h1",
+          side: "hold",
+          quantity: 1,
+          price: 1,
+          date: "2026-02-01"
+        },
+        makeAsset()
+      ),
+      null
+    );
+  });
+
+  it("sorts a same-day reward before a same-day sell", function () {
+    const sorted = [
+      makeOrder({
+        id: "sell-same",
+        side: "sell",
+        quantity: 1,
+        price: 1,
+        date: "2026-02-01",
+        createdAt: 1
+      }),
+      makeOrder({
+        id: "reward-same",
+        side: "reward",
+        quantity: 1,
+        price: 0,
+        date: "2026-02-01",
+        createdAt: 2
+      }),
+      makeOrder({
+        id: "buy-same",
+        side: "buy",
+        quantity: 1,
+        price: 1,
+        date: "2026-02-01",
+        createdAt: 3
+      })
+    ]
+      .slice()
+      .sort(Orders.compareOrders)
+      .map(function (order) {
+        return order.id;
+      });
+    assert.deepEqual(sorted, ["reward-same", "buy-same", "sell-same"]);
+  });
+
+  it("opens a zero-cost lot, leaves net investment and win rate unchanged, and raises listed unrealized P/L", function () {
+    const asset = makeAsset({
+      lastQuote: { price: 1 },
+      orders: [
+        makeOrder({
+          id: "b1",
+          side: "buy",
+          quantity: 1000,
+          price: 1,
+          date: "2026-01-01",
+          createdAt: 1
+        }),
+        makeOrder({
+          id: "r1",
+          side: "reward",
+          quantity: 10,
+          price: 0,
+          date: "2026-02-01",
+          createdAt: 2
+        })
+      ]
+    });
+    const result = Orders.computeAssetOrders(asset, AS_OF);
+    assert.equal(result.oversell, false);
+    nearlyEqual(result.quantity, 1010);
+    nearlyEqual(result.remainingCostBasis, 1000);
+    nearlyEqual(result.averageBuyPrice, 1000 / 1010);
+    nearlyEqual(result.netInvestment, 1000);
+    nearlyEqual(result.unrealizedPnl, 10);
+    assert.equal(result.winRate, null);
+    assert.equal(result.closedSellCount, 0);
+    nearlyEqual(result.ahpOpenDays, (1000 * 90 + 10 * 59) / 1010);
+  });
+
+  it("lets a same-day sell consume a reward lot", function () {
+    const asset = makeAsset({
+      orders: [
+        makeOrder({
+          id: "r1",
+          side: "reward",
+          quantity: 5,
+          price: 0,
+          date: "2026-03-01",
+          createdAt: 2
+        }),
+        makeOrder({
+          id: "s1",
+          side: "sell",
+          quantity: 5,
+          price: 1,
+          date: "2026-03-01",
+          createdAt: 1
+        })
+      ]
+    });
+    const result = Orders.computeAssetOrders(asset, AS_OF);
+    assert.equal(result.oversell, false);
+    nearlyEqual(result.quantity, 0);
+    nearlyEqual(result.remainingCostBasis, 0);
+    nearlyEqual(result.realizedPnl, 5);
+    nearlyEqual(result.netInvestment, -5);
+    nearlyEqual(result.winRate, 1);
+    assert.equal(result.closedSellCount, 1);
+  });
+
+  it("flags oversell after a reward a later sell depended on is removed", function () {
+    const orders = [
+      makeOrder({
+        id: "b1",
+        side: "buy",
+        quantity: 5,
+        price: 1,
+        date: "2026-01-01",
+        createdAt: 1
+      }),
+      makeOrder({
+        id: "r1",
+        side: "reward",
+        quantity: 5,
+        price: 0,
+        date: "2026-02-01",
+        createdAt: 2
+      }),
+      makeOrder({
+        id: "s1",
+        side: "sell",
+        quantity: 8,
+        price: 1,
+        date: "2026-03-01",
+        createdAt: 3
+      })
+    ];
+    const withReward = makeAsset({ orders: orders });
+    assert.equal(Orders.computeAssetOrders(withReward, AS_OF).oversell, false);
+    nearlyEqual(Orders.computeAssetOrders(withReward, AS_OF).quantity, 2);
+
+    const withoutReward = makeAsset({
+      orders: orders.filter(function (order) {
+        return order.id !== "r1";
+      })
+    });
+    assert.equal(Orders.computeAssetOrders(withoutReward, AS_OF).oversell, true);
+  });
+
+  it("does not change a custom holding's manual value when a reward raises quantity", function () {
+    const doc = {
+      version: 1,
+      portfolios: [
+        {
+          id: "p1",
+          name: "Custom",
+          assets: [
+            makeAsset({
+              id: "usdt-custom",
+              name: "USDT",
+              custom: true,
+              provider: "",
+              ticker: "",
+              value: 1000,
+              orders: [
+                makeOrder({
+                  id: "b1",
+                  side: "buy",
+                  quantity: 1000,
+                  price: 1,
+                  date: "2026-01-01",
+                  createdAt: 1
+                }),
+                makeOrder({
+                  id: "r1",
+                  side: "reward",
+                  quantity: 10,
+                  price: 0,
+                  date: "2026-02-01",
+                  createdAt: 2
+                })
+              ]
+            })
+          ]
+        }
+      ]
+    };
+    Orders.recomputeOrderResults(doc, AS_OF);
+    const asset = doc.portfolios[0].assets[0];
+    nearlyEqual(asset.quantity, 1010);
+    nearlyEqual(asset.value, 1000);
+    nearlyEqual(doc.orderResults.byAssetId["usdt-custom"].netInvestment, 1000);
+    nearlyEqual(doc.orderResults.byAssetId["usdt-custom"].unrealizedPnl, 0);
+  });
+
+  it("updates listed value from remaining quantity times quote after a reward", function () {
+    const doc = {
+      version: 1,
+      portfolios: [
+        {
+          id: "p1",
+          name: "Listed",
+          assets: [
+            makeAsset({
+              id: "usdt",
+              name: "USDT",
+              type: "Crypto",
+              provider: "coingecko",
+              ticker: "tether",
+              value: 0,
+              lastQuote: { price: 1 },
+              orders: [
+                makeOrder({
+                  id: "b1",
+                  side: "buy",
+                  quantity: 1000,
+                  price: 1,
+                  date: "2026-01-01",
+                  createdAt: 1
+                }),
+                makeOrder({
+                  id: "r1",
+                  side: "reward",
+                  quantity: 10,
+                  price: 0,
+                  date: "2026-02-01",
+                  createdAt: 2
+                })
+              ]
+            })
+          ]
+        }
+      ]
+    };
+    Orders.recomputeOrderResults(doc, AS_OF);
+    nearlyEqual(doc.portfolios[0].assets[0].quantity, 1010);
+    nearlyEqual(doc.portfolios[0].assets[0].value, 1010);
+    nearlyEqual(doc.orderResults.byAssetId.usdt.unrealizedPnl, 10);
+    nearlyEqual(doc.orderResults.byAssetId.usdt.netInvestment, 1000);
+  });
+});

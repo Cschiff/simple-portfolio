@@ -101,9 +101,9 @@ test.describe("import validation", function () {
     const two = assetRow(page, "Two");
     await expect(one).toBeVisible();
     await expect(two).toBeVisible();
-    await expect(one).toContainText("Avg buy " + money(10));
-    await expect(two).toContainText("Avg buy " + money(11));
-    await expect(one).not.toContainText("Avg buy " + money(11));
+    await expect(one).toContainText("Avg cost " + money(10));
+    await expect(two).toContainText("Avg cost " + money(11));
+    await expect(one).not.toContainText("Avg cost " + money(11));
 
     await two.getByRole("button", { name: "History" }).click();
     await expect(page.locator("#history-dialog")).toBeVisible();

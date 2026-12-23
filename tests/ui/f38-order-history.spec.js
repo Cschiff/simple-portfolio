@@ -241,7 +241,7 @@ test.describe("F38 order history", function () {
     await closeHistory(page);
 
     const row = assetRow(page, "ABC");
-    await expect(row).toContainText("Avg buy " + money(120));
+    await expect(row).toContainText("Avg cost " + money(120));
     await expect(row).toContainText("Net " + money(325));
     await expect(row).toContainText("Win 100.0%");
     await expect(row).toContainText("AHP closed 47.4d");
@@ -258,7 +258,7 @@ test.describe("F38 order history", function () {
     await expect(page.locator("#history-dialog-meta")).toContainText("Remaining quantity 5");
   });
 
-  test("fee buy shows average buy $101", async function ({ page, app }) {
+  test("fee buy shows average cost $101", async function ({ page, app }) {
     await createPortfolio(page, "Fees");
     await addAsset(page, {
       name: "FEE",
@@ -275,7 +275,7 @@ test.describe("F38 order history", function () {
     });
     await expect(page.locator("#order-dialog")).toBeHidden();
     await closeHistory(page);
-    await expect(assetRow(page, "FEE")).toContainText("Avg buy " + money(101));
+    await expect(assetRow(page, "FEE")).toContainText("Avg cost " + money(101));
     await openHistory(page, "FEE");
     await expectIndicator(page, "#history-indicators", "average-buy", money(101));
     await expectIndicator(page, "#history-indicators", "remaining-cost", money(1010));
