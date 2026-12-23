@@ -265,7 +265,7 @@
   /** Why normalizeOrder would drop this row — used by import preview. */
   function orderDropReason(order) {
     if (!order || typeof order !== "object") return "not an object";
-    if (order.side !== "buy" && order.side !== "sell") return "invalid side";
+    if (!Orders.isKnownOrderSide(order.side)) return "invalid side";
     var quantity = Number(order.quantity);
     if (!isFinite(quantity) || quantity <= 0) return "invalid quantity";
     var price = Number(order.price);

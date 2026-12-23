@@ -54,6 +54,7 @@
     orderSide: document.getElementById("order-side"),
     orderQuantity: document.getElementById("order-quantity"),
     orderPrice: document.getElementById("order-price"),
+    orderPriceHint: document.getElementById("order-price-hint"),
     orderDate: document.getElementById("order-date"),
     orderFees: document.getElementById("order-fees"),
     orderAccount: document.getElementById("order-account"),
@@ -399,14 +400,24 @@
   }
 
   function sideBadge(side) {
-    var label = side === "sell" ? "Sell" : "Buy";
-    return (
-      '<span class="' +
-      (side === "sell" ? "side-sell" : "side-buy") +
-      '">' +
-      label +
-      "</span>"
-    );
+    var label = side === "sell" ? "Sell" : side === "reward" ? "Reward" : "Buy";
+    var className =
+      side === "sell" ? "side-sell" : side === "reward" ? "side-reward" : "side-buy";
+    return '<span class="' + className + '">' + label + "</span>";
+  }
+
+  function orderSideLabel(side) {
+    if (side === "sell") return "sell";
+    if (side === "reward") return "reward";
+    return "buy";
+  }
+
+  function syncOrderPriceHint() {
+    var isReward = els.orderSide && els.orderSide.value === "reward";
+    if (els.orderPriceHint) els.orderPriceHint.hidden = !isReward;
+    if (!editingOrderId && isReward && els.orderPrice && els.orderPrice.value === "") {
+      els.orderPrice.value = "0";
+    }
   }
 
   function renderOrderCells(order, includeAssetName, assetName) {
@@ -534,7 +545,7 @@
       '<div class="asset-indicators" data-asset-indicators="' +
       escapeHtml(asset.id) +
       '">' +
-      "<div>Avg buy " +
+      "<div>Avg cost " +
       escapeHtml(formatAverageBuy(result.averageBuyPrice)) +
       " · Cost wt " +
       escapeHtml(formatCostWeight(result.costWeight)) +
@@ -689,7 +700,7 @@
     el.hidden = false;
     el.innerHTML =
       indicatorItem(
-        "Average buy",
+        "Average cost",
         escapeHtml(formatAverageBuy(result && result.averageBuyPrice)),
         "average-buy"
       ) +
@@ -2191,14 +2202,18 @@
       ? order.account || ""
       : asset.platform || "";
     els.orderNotes.value = order ? order.notes || "" : "";
+    syncOrderPriceHint();
     els.orderDialog.showModal();
     els.orderQuantity.focus();
   }
 
   function readOrderForm(asset) {
-    var side = els.orderSide.value === "sell" ? "sell" : els.orderSide.value === "buy" ? "buy" : "";
+    var side = Orders.isKnownOrderSide(els.orderSide.value) ? els.orderSide.value : "";
     var quantity = Number(els.orderQuantity.value);
-    var price = Number(els.orderPrice.value);
+    var price =
+      side === "reward" && (els.orderPrice.value === "" || els.orderPrice.value == null)
+        ? 0
+        : Number(els.orderPrice.value);
     var fees =
       els.orderFees.value === "" || els.orderFees.value == null
         ? 0
@@ -2207,7 +2222,7 @@
     var account = els.orderAccount.value.trim() || (asset && asset.platform) || "";
     var notes = els.orderNotes.value.trim();
     if (!side) {
-      alert("Choose Buy or Sell.");
+      alert("Choose Buy, Sell, or Reward.");
       return null;
     }
     if (!isFinite(quantity) || quantity <= 0) {
@@ -2298,7 +2313,7 @@
       return item.id === orderId;
     });
     if (!order) return;
-    var sideLabel = order.side === "sell" ? "sell" : "buy";
+    var sideLabel = orderSideLabel(order.side);
     if (
       !confirm(
         "Delete this " +
@@ -2972,6 +2987,18 @@
     historyAssetId = null;
   });
   els.orderForm.addEventListener("submit", saveOrder);
+  els.orderSide.addEventListener("change", function () {
+    if (!editingOrderId && els.orderSide.value === "reward") {
+      els.orderPrice.value = "0";
+    } else if (
+      !editingOrderId &&
+      els.orderSide.value !== "reward" &&
+      els.orderPrice.value === "0"
+    ) {
+      els.orderPrice.value = "";
+    }
+    syncOrderPriceHint();
+  });
   document.getElementById("btn-asset-cancel").addEventListener("click", function () {
     hideNewPlatformRow();
     hideNewTypeRow();

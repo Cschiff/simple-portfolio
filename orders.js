@@ -95,10 +95,19 @@
     return days < 1 ? 1 : days;
   }
 
+  function isKnownOrderSide(side) {
+    return side === "buy" || side === "sell" || side === "reward";
+  }
+
+  /** Buys and rewards open lots; same-day sells come after so a credit can be sold. */
+  function orderSideSortRank(side) {
+    return side === "sell" ? 1 : 0;
+  }
+
   function compareOrders(a, b) {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-    var sideA = a.side === "sell" ? 1 : 0;
-    var sideB = b.side === "sell" ? 1 : 0;
+    var sideA = orderSideSortRank(a.side);
+    var sideB = orderSideSortRank(b.side);
     if (sideA !== sideB) return sideA - sideB;
     var createdA = typeof a.createdAt === "number" ? a.createdAt : 0;
     var createdB = typeof b.createdAt === "number" ? b.createdAt : 0;
@@ -112,7 +121,7 @@
 
   function normalizeOrder(order, asset) {
     if (!order || typeof order !== "object") return null;
-    var side = order.side === "buy" || order.side === "sell" ? order.side : null;
+    var side = isKnownOrderSide(order.side) ? order.side : null;
     if (!side) return null;
     var quantity = Number(order.quantity);
     var price = Number(order.price);
@@ -210,6 +219,17 @@
     return (lot.originalQty * lot.price + lot.fee) / lot.originalQty;
   }
 
+  /**
+   * AHP uses price × quantity when the lot has a positive price. Zero-cost lots
+   * (rewards, or opening buys at 0) weight by quantity so they still have a
+   * holding period instead of dropping out of the average.
+   */
+  function lotHoldingWeight(lot, qty) {
+    var price = Number(lot && lot.price);
+    if (isFinite(price) && price > 0) return qty * price;
+    return qty;
+  }
+
   function isCustomAsset(asset) {
     if (!asset) return false;
     if (asset.custom) return true;
@@ -252,7 +272,7 @@
 
     orders.forEach(function (order) {
       if (oversell) return;
-      if (order.side === "buy") {
+      if (order.side === "buy" || order.side === "reward") {
         lots.push({
           remainingQty: order.quantity,
           originalQty: order.quantity,
@@ -260,7 +280,10 @@
           fee: order.fees || 0,
           date: order.date
         });
-        netInvestment += order.quantity * order.price + (order.fees || 0);
+        // A reward credits units the holder did not pay for; net investment stays put.
+        if (order.side === "buy") {
+          netInvestment += order.quantity * order.price + (order.fees || 0);
+        }
         return;
       }
 
@@ -271,7 +294,7 @@
         var take = Math.min(lot.remainingQty, remainingSell);
         var unitCost = lotUnitCost(lot);
         costSold += unitCost * take;
-        var weight = take * lot.price;
+        var weight = lotHoldingWeight(lot, take);
         closedWeight += weight;
         closedWeightedDays += weight * holdingPeriodDays(lot.date, order.date);
         lot.remainingQty -= take;
@@ -294,13 +317,15 @@
     var remainingQty = 0;
     var remainingCostBasis = 0;
     var remainingBuyValue = 0;
+    var openAhpWeight = 0;
     var openWeightedDays = 0;
     lots.forEach(function (lot) {
       remainingQty += lot.remainingQty;
       remainingCostBasis += lotUnitCost(lot) * lot.remainingQty;
       remainingBuyValue += lot.remainingQty * lot.price;
-      openWeightedDays +=
-        lot.remainingQty * lot.price * holdingPeriodDays(lot.date, asOf);
+      var openWeight = lotHoldingWeight(lot, lot.remainingQty);
+      openAhpWeight += openWeight;
+      openWeightedDays += openWeight * holdingPeriodDays(lot.date, asOf);
     });
 
     var hasOrders = orders.length > 0;
@@ -328,9 +353,9 @@
       closedSellCount: closedSellCount,
       winningClosedSellCount: winningClosedSellCount,
       ahpClosedDays: closedWeight ? closedWeightedDays / closedWeight : null,
-      ahpOpenDays: remainingBuyValue ? openWeightedDays / remainingBuyValue : null,
+      ahpOpenDays: openAhpWeight ? openWeightedDays / openAhpWeight : null,
       closedBuyValue: closedWeight,
-      openBuyValue: remainingBuyValue,
+      openBuyValue: openAhpWeight,
       closedWeightedDays: closedWeightedDays,
       openWeightedDays: openWeightedDays
     };
@@ -477,6 +502,7 @@
     emptyRollup: emptyRollup,
     emptyOrderResults: emptyOrderResults,
     isOrderDate: isOrderDate,
+    isKnownOrderSide: isKnownOrderSide,
     utcMsFromDateString: utcMsFromDateString,
     holdingPeriodDays: holdingPeriodDays,
     compareOrders: compareOrders,

@@ -67,6 +67,6 @@ test.describe("F22 custom asset", function () {
     await closeHistory(page);
     state = await readState(page);
     expect(state.portfolios[0].assets[0].quantity).toBe(1);
-    await expect(assetRow(page, "House")).toContainText("Avg buy " + money(480000));
+    await expect(assetRow(page, "House")).toContainText("Avg cost " + money(480000));
   });
 });

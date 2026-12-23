@@ -390,7 +390,9 @@ async function addOrder(page, assetName, order) {
   await expect(page.locator("#order-dialog")).toBeVisible();
   await page.locator("#order-side").selectOption(order.side || "buy");
   await page.locator("#order-quantity").fill(String(order.quantity));
-  await page.locator("#order-price").fill(String(order.price));
+  await page.locator("#order-price").fill(
+    String(order.price != null ? order.price : order.side === "reward" ? 0 : "")
+  );
   await page.locator("#order-date").fill(order.date);
   await page.locator("#order-fees").fill(String(order.fees != null ? order.fees : 0));
   if (order.account != null) {

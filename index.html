@@ -151,7 +151,7 @@
         <div class="panel">
           <div class="panel-header">
             <h2>Order history</h2>
-            <p class="muted">Buys and sells for every asset in this portfolio, including closed holdings.</p>
+            <p class="muted">Buys, sells, and rewards for every asset in this portfolio, including closed holdings.</p>
           </div>
           <div class="table-wrap">
             <table class="asset-table">
@@ -172,7 +172,7 @@
             </table>
           </div>
           <div id="portfolio-history-empty" class="empty-state compact" hidden>
-            <p>No orders yet. Open History on an asset to add a buy or sell.</p>
+            <p>No orders yet. Open History on an asset to add a buy, sell, or reward.</p>
           </div>
         </div>
       </section>
@@ -224,7 +224,7 @@
         <label>
           Quantity
           <input id="asset-quantity" name="quantity" type="number" min="0" step="any" />
-          <span id="asset-quantity-hint" class="field-hint" hidden>Quantity and cost come from this asset’s orders. Change a buy or sell to update them.</span>
+          <span id="asset-quantity-hint" class="field-hint" hidden>Quantity and cost come from this asset’s orders. Change a buy, sell, or reward to update them.</span>
         </label>
         <label class="check-row">
           <input id="asset-custom" name="custom" type="checkbox" />
@@ -296,7 +296,7 @@
           </table>
         </div>
         <div id="asset-history-empty" class="empty-state compact" hidden>
-          <p>No orders for this asset yet. Add a buy or sell to start its history.</p>
+          <p>No orders for this asset yet. Add a buy, sell, or reward to start its history.</p>
         </div>
         <div class="dialog-actions history-dialog-actions">
           <button type="button" id="btn-history-close" class="btn btn-secondary">Close</button>
@@ -313,6 +313,7 @@
           <select id="order-side" name="side" required>
             <option value="buy">Buy</option>
             <option value="sell">Sell</option>
+            <option value="reward">Reward</option>
           </select>
         </label>
         <label>
@@ -322,6 +323,7 @@
         <label>
           Price
           <input id="order-price" name="price" type="number" min="0" step="any" required />
+          <span id="order-price-hint" class="field-hint" hidden>Rewards default to a $0 cost basis.</span>
         </label>
         <label>
           Date

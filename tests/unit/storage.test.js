@@ -117,6 +117,31 @@ describe("storage corrupt load recovery inputs", function () {
     assert.match(schemaLoad.recovery.reason, /failed validation/);
   });
 
+  it("keeps reward orders and still drops unknown sides", function () {
+    const doc = validDoc();
+    doc.portfolios[0].assets[0].orders.push({
+      id: "r1",
+      side: "reward",
+      quantity: 3,
+      price: 0,
+      date: "2026-01-02",
+      fees: 0,
+      createdAt: 2
+    });
+    const loaded = Storage.inspectRawDocument(JSON.stringify(doc));
+    assert.equal(loaded.loadedValid, true);
+    assert.equal(loaded.loadWarnings, null);
+    assert.equal(loaded.state.portfolios[0].assets[0].orders.length, 2);
+    assert.equal(loaded.state.portfolios[0].assets[0].orders[1].side, "reward");
+    assert.equal(loaded.state.portfolios[0].assets[0].quantity, 5);
+    assert.equal(Storage.orderDropReason({ side: "hold" }), "invalid side");
+
+    const preview = Storage.previewImport(doc, Storage.defaultState());
+    assert.equal(preview.issues.droppedOrders.length, 0);
+    assert.equal(preview.next.portfolios[0].assets[0].orders.length, 2);
+    assert.equal(preview.next.portfolios[0].assets[0].orders[1].side, "reward");
+  });
+
   it("loads a valid document and reports dropped orders", function () {
     const doc = validDoc();
     doc.portfolios[0].assets[0].orders.push({
