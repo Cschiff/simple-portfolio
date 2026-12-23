@@ -165,8 +165,7 @@
    * (CoinGecko price + search), so budget is 2 * 20s + 5s.
    */
   var LOOKUP_TIMEOUT_MS = BACKEND_PROVIDER_TIMEOUT_MS * 2 + 5000;
-  var quoteFetchTimeoutMs = Quotes.quoteFetchTimeoutMs;
-  var countUniqueFinnhub = Quotes.countUniqueFinnhub;
+  var quoteFetchTimeoutMsForRequests = Quotes.quoteFetchTimeoutMsForRequests;
   var isTimeoutError = Quotes.isTimeoutError;
   var isQuoteTimeout = Quotes.isQuoteTimeout;
 
@@ -959,20 +958,23 @@
             });
           })
           .catch(function (err) {
-            if (isLookupTimeoutError(err) || isBackendUnresponsiveError(err)) {
-              if (isLookupTimeoutError(err)) {
-                incompleteNames.push(asset.name || asset.ticker);
-                asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
-                  error: lookupFailureMessage({ errorClass: "timeout" })
-                });
-              }
+            if (isLookupTimeoutError(err)) {
+              incompleteNames.push(asset.name || asset.ticker);
+              asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
+                error: lookupFailureMessage({ errorClass: "timeout" })
+              });
               return;
             }
-            asset.tickerUnvalidated = false;
-            clearedAny = true;
-            invalidNames.push(asset.name || asset.ticker);
+            if (isBackendUnresponsiveError(err)) {
+              return;
+            }
+            // HTTP 500 and other lookup failures where the check could not run.
+            incompleteNames.push(asset.name || asset.ticker);
             asset.lastQuote = Object.assign({}, asset.lastQuote || {}, {
-              error: formatApiError(err && err.message) || "Ticker lookup failed."
+              error: lookupFailureMessage({
+                errorClass: "provider_error",
+                error: formatApiError(err && err.message) || "Ticker lookup failed."
+              })
             });
           });
       }
@@ -1333,7 +1335,7 @@
     }
 
     function runAttempt() {
-      var timeoutMs = quoteFetchTimeoutMs(countUniqueFinnhub(pending));
+      var timeoutMs = quoteFetchTimeoutMsForRequests(pending);
       setPriceStatus(
         attempt === 1
           ? "Refreshing prices..."
