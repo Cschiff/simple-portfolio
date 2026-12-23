@@ -518,17 +518,23 @@
     } catch (writeErr) {
       return { ok: false, reason: "write", oversell: null };
     }
-    if (previous && previous !== payload) {
+    // Copy the previous primary into last-good only when that previous value is a
+    // valid document. A corrupt primary must not replace a restorable snapshot.
+    var previousIsValid = !!(previous && inspectRawDocument(previous).loadedValid);
+    if (previousIsValid && previous !== payload) {
       try {
         store.setItem(LAST_GOOD_KEY, previous);
       } catch (snapshotErr) {
         // Primary save succeeded; last-good is best-effort.
       }
     }
-    try {
-      store.removeItem(CORRUPT_KEY);
-    } catch (clearErr) {
-      // ignore
+    // Leave the corrupt key until recovery is resolved (restore or dismiss).
+    if (!previous || previousIsValid) {
+      try {
+        store.removeItem(CORRUPT_KEY);
+      } catch (clearErr) {
+        // ignore
+      }
     }
     return { ok: true, reason: null, oversell: null };
   }

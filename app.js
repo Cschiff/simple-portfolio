@@ -92,11 +92,14 @@
     importDiffBlock: document.getElementById("import-diff-block"),
     importConfirm: document.getElementById("btn-import-confirm"),
     importCancel: document.getElementById("btn-import-cancel"),
+    exportBtn: document.getElementById("btn-export"),
     recoveryBanner: document.getElementById("storage-recovery-banner"),
     recoveryMessage: document.getElementById("storage-recovery-message"),
     recoveryExportRaw: document.getElementById("btn-recovery-export-raw"),
     recoveryRestore: document.getElementById("btn-recovery-restore"),
     recoveryDismiss: document.getElementById("btn-recovery-dismiss"),
+    lastGoodBanner: document.getElementById("storage-last-good-banner"),
+    lastGoodRestore: document.getElementById("btn-last-good-restore"),
     tabBanner: document.getElementById("storage-tab-banner"),
     tabReload: document.getElementById("btn-tab-reload"),
     tabKeep: document.getElementById("btn-tab-keep"),
@@ -208,7 +211,15 @@
     return result.state;
   }
 
+  function recoveryWriteBlocked() {
+    return !!storageRecovery;
+  }
+
   function saveState() {
+    // Bug 1: keep last-good and the corrupt key untouched while recovery is showing.
+    if (recoveryWriteBlocked()) {
+      return false;
+    }
     var result = Storage.saveToStorage(window.localStorage, state);
     if (result.reason === "oversell") {
       alert(
@@ -1619,6 +1630,17 @@
       }
     }
 
+    if (els.exportBtn) {
+      els.exportBtn.disabled = !!storageRecovery;
+      els.exportBtn.title = storageRecovery
+        ? "Export is unavailable while saved data is in recovery. Use Export raw."
+        : "";
+    }
+
+    if (els.lastGoodBanner) {
+      els.lastGoodBanner.hidden = !canOfferOrphanLastGood();
+    }
+
     if (els.tabBanner) {
       els.tabBanner.hidden = !tabConflict;
     }
@@ -1681,6 +1703,17 @@
       storageRecovery.raw,
       "application/json"
     );
+  }
+
+  /** Primary key missing after dismiss (or a cleared document) with a valid last-good snapshot. */
+  function canOfferOrphanLastGood() {
+    if (storageRecovery) return false;
+    try {
+      if (localStorage.getItem(STORAGE_KEY)) return false;
+      return Storage.inspectLastGood(localStorage.getItem(LAST_GOOD_KEY)).ok;
+    } catch (err) {
+      return false;
+    }
   }
 
   function restoreLastGood() {
@@ -2488,6 +2521,7 @@
   }
 
   function exportJson() {
+    if (storageRecovery) return;
     var stamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(
       "portfolios-" + stamp + ".json",
@@ -2847,6 +2881,9 @@
   }
   if (els.recoveryDismiss) {
     els.recoveryDismiss.addEventListener("click", dismissCorruptToEmpty);
+  }
+  if (els.lastGoodRestore) {
+    els.lastGoodRestore.addEventListener("click", restoreLastGood);
   }
   if (els.tabReload) {
     els.tabReload.addEventListener("click", function () {
