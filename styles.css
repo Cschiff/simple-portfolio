@@ -571,6 +571,12 @@ main {
   color: var(--muted);
 }
 
+.legend .ticker-group {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
 .swatch {
   width: 8px;
   height: 8px;
