@@ -1616,16 +1616,101 @@
     });
   }
 
+  function displayListedTicker(asset) {
+    var provider = String((asset && asset.provider) || "")
+      .trim()
+      .toLowerCase();
+    var ticker = String((asset && asset.ticker) || "").trim();
+    if (provider === "finnhub") return ticker.toUpperCase();
+    if (provider === "coingecko") return ticker.toLowerCase();
+    return ticker;
+  }
+
+  /**
+   * Combined holding view: listed rows group by provider + ticker
+   * (case-insensitive). Custom rows have no ticker and group by name.
+   * A custom name never joins a listed ticker group. Rows stay one per platform.
+   */
+  function tickerAllocation(assets) {
+    var total = sumAssets(assets);
+    var map = {};
+    var keys = [];
+    (assets || []).forEach(function (asset) {
+      var ticker = String((asset && asset.ticker) || "").trim();
+      var listed = !isCustomAsset(asset) && !!ticker;
+      var label;
+      var key;
+      if (listed) {
+        var provider = String(asset.provider || "")
+          .trim()
+          .toLowerCase();
+        label = displayListedTicker(asset);
+        key = "listed\0" + provider + "\0" + ticker.toLowerCase();
+      } else {
+        label = String((asset && asset.name) || "").trim() || "Unnamed";
+        key = "custom\0" + label.toLowerCase();
+      }
+      if (!map[key]) {
+        map[key] = {
+          groupId: listed
+            ? "listed:" +
+              String(asset.provider || "")
+                .trim()
+                .toLowerCase() +
+              ":" +
+              ticker.toLowerCase()
+            : "custom:" + label.toLowerCase(),
+          label: label,
+          quantity: 0,
+          value: 0,
+          platforms: []
+        };
+        keys.push(key);
+      }
+      map[key].quantity += remainingQuantity(asset);
+      map[key].value += marketValue(asset);
+      var platform = String((asset && asset.platform) || "").trim() || "Unspecified";
+      if (map[key].platforms.indexOf(platform) === -1) {
+        map[key].platforms.push(platform);
+      }
+    });
+    return keys
+      .map(function (key) {
+        var item = map[key];
+        item.platforms.sort(function (a, b) {
+          return a.localeCompare(b);
+        });
+        return {
+          groupId: item.groupId,
+          label: item.label,
+          quantity: item.quantity,
+          value: item.value,
+          share: total ? (item.value / total) * 100 : 0,
+          platforms: item.platforms
+        };
+      })
+      .filter(function (item) {
+        return item.quantity > 0 || item.value > 0;
+      })
+      .sort(function (a, b) {
+        if (b.value !== a.value) return b.value - a.value;
+        if (b.quantity !== a.quantity) return b.quantity - a.quantity;
+        return String(a.label).localeCompare(String(b.label));
+      });
+  }
+
   function renderAllocations(target, assets) {
     var typeItems = allocation(assets, "type", allAssetTypes());
     var riskItems = allocation(assets, "risk", RISK_LEVELS);
     var platformItems = allocation(assets, "platform", knownPlatforms().concat(["Unspecified"]));
+    var tickerItems = tickerAllocation(assets);
     target.innerHTML =
       allocationCard("By type", typeItems, typeClass) +
       allocationCard("By platform", platformItems, platformClass) +
       allocationCard("By risk", riskItems, function (label) {
         return RISK_BAR[label] || "type-other";
-      });
+      }) +
+      tickerAllocationCard(tickerItems);
   }
 
   function allocationCard(title, items, classFor) {
@@ -1663,6 +1748,55 @@
       '<article class="allocation-card"><h3>' +
       title +
       '</h3><div class="bar">' +
+      bar +
+      '</div><div class="legend">' +
+      legend +
+      "</div></article>"
+    );
+  }
+
+  function tickerAllocationCard(items) {
+    var bar = items
+      .map(function (item) {
+        return (
+          '<span class="' +
+          platformClass(item.label) +
+          '" style="width:' +
+          item.share +
+          '%" title="' +
+          escapeHtml(item.label) +
+          '"></span>'
+        );
+      })
+      .join("");
+    var legend = items.length
+      ? items
+          .map(function (item) {
+            var qtyText =
+              item.quantity > 0 ? " " + escapeHtml(formatQuantity(item.quantity)) : "";
+            var platformText = item.platforms.length
+              ? " · " + escapeHtml(item.platforms.join(", "))
+              : "";
+            return (
+              '<span class="ticker-group" data-ticker-group="' +
+              escapeHtml(item.groupId) +
+              '"><i class="swatch ' +
+              platformClass(item.label) +
+              '"></i>' +
+              escapeHtml(item.label) +
+              qtyText +
+              " " +
+              item.share.toFixed(0) +
+              "% · " +
+              money(item.value) +
+              platformText +
+              "</span>"
+            );
+          })
+          .join("")
+      : "<span>No values yet</span>";
+    return (
+      '<article class="allocation-card" data-allocation="ticker"><h3>By ticker</h3><div class="bar">' +
       bar +
       '</div><div class="legend">' +
       legend +
